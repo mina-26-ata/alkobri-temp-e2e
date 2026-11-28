@@ -62,17 +62,27 @@ namespace AlKobri.Host
         {
             if (File.Exists(_filePath))
             {
-                byte[] encrypted = File.ReadAllBytes(_filePath);
-                byte[] plain = ProtectedData.Unprotect(encrypted, PurposeEntropy, DataProtectionScope.CurrentUser);
-                string text = Encoding.UTF8.GetString(plain);
-                Array.Clear(plain, 0, plain.Length);
-                PersistedHostState loaded = _json.Deserialize<PersistedHostState>(text);
-                if (loaded != null && !string.IsNullOrEmpty(loaded.IdentityCngPrivateBlobB64))
+                try
                 {
-                    if (loaded.PairedAssistants == null)
-                        loaded.PairedAssistants = new List<PairedAssistantEntry>();
-                    return loaded;
+                    byte[] encrypted = File.ReadAllBytes(_filePath);
+                    byte[] plain = ProtectedData.Unprotect(encrypted, PurposeEntropy, DataProtectionScope.CurrentUser);
+                    string text = Encoding.UTF8.GetString(plain);
+                    Array.Clear(plain, 0, plain.Length);
+                    PersistedHostState loaded = _json.Deserialize<PersistedHostState>(text);
+                    if (loaded != null && !string.IsNullOrEmpty(loaded.IdentityCngPrivateBlobB64))
+                    {
+                        if (loaded.PairedAssistants == null)
+                            loaded.PairedAssistants = new List<PairedAssistantEntry>();
+                        return loaded;
+                    }
                 }
+                catch (Exception)
+                {
+                    // Unreadable/corrupt state must never stop the program from opening.
+                    // Keep the bad file for inspection and start fresh (assistants must pair again).
+                }
+                try { File.Move(_filePath, _filePath + ".corrupt-" + DateTime.UtcNow.ToString("yyyyMMddHHmmss")); }
+                catch { try { File.Delete(_filePath); } catch { } }
             }
 
             PersistedHostState fresh = new PersistedHostState
@@ -96,7 +106,10 @@ namespace AlKobri.Host
             byte[] plain = Encoding.UTF8.GetBytes(_json.Serialize(state));
             byte[] encrypted = ProtectedData.Protect(plain, PurposeEntropy, DataProtectionScope.CurrentUser);
             Array.Clear(plain, 0, plain.Length);
-            File.WriteAllBytes(_filePath, encrypted);
+            string tmp = _filePath + ".tmp";
+            File.WriteAllBytes(tmp, encrypted);
+            if (File.Exists(_filePath)) File.Replace(tmp, _filePath, null);
+            else File.Move(tmp, _filePath);
         }
 
         public void DeleteAllLocalData()
