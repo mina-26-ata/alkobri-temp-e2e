@@ -160,6 +160,7 @@ namespace AlKobri.Host
                 }
             }
 
+            PruneExpiredChallenges();
             string challengeId = Base64Url.Encode(HostCryptoPrimitives.RandomBytes(16));
             byte[] nonceH = HostCryptoPrimitives.RandomBytes(16);
             long exp = NowMs() + 30000L;
@@ -356,6 +357,17 @@ namespace AlKobri.Host
             msg["ts_ms"] = now;
             msg["sig"] = Base64Url.Encode(sig);
             return _json.Serialize(msg);
+        }
+
+        private void PruneExpiredChallenges()
+        {
+            long now = NowMs();
+            List<string> dead = new List<string>();
+            foreach (KeyValuePair<string, PendingChallengeInfo> kv in _challenges)
+            {
+                if (kv.Value.Used || now > kv.Value.ExpiresAtMs + 60000L) dead.Add(kv.Key);
+            }
+            for (int i = 0; i < dead.Count; i++) _challenges.Remove(dead[i]);
         }
 
         private PendingChallengeInfo ConsumeChallenge(string id, string mode, string sockId)
