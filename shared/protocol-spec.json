@@ -1,0 +1,68 @@
+{
+  "protocolVersion": 1,
+  "domains": {
+    "signature": "ALKOBRI-SIG-v1",
+    "pairTokenHmac": "ALKOBRI-PAIR-TOKEN-v1",
+    "sas": "sas_v1",
+    "hkdfH2VPrefix": "alkobri-v1-h2v:",
+    "hkdfV2HPrefix": "alkobri-v1-v2h:"
+  },
+  "limits": {
+    "maxWirePacketBytes": 524288,
+    "maxTilePayloadBytes": 458752,
+    "maxTextTypeChars": 512,
+    "minDragDurationMs": 50,
+    "maxDragDurationMs": 1500,
+    "pairInviteTtlMs": 300000,
+    "maxPairFailuresPerInvite": 3,
+    "challengeTtlMs": 30000,
+    "approvalTimeoutMs": 45000,
+    "rateLimitWindowMs": 600000,
+    "maxSessionAttemptsPerWindow": 5,
+    "maxMouseMovePerSec": 60,
+    "maxDiscreteInputsPerSec": 30,
+    "chordLeaseMs": 300,
+    "dragLeaseMs": 2000,
+    "guardPollIntervalMs": 250,
+    "heartbeatIntervalMs": 1000,
+    "heartbeatTimeoutMs": 3000
+  },
+  "directions": {
+    "H2V": 1,
+    "V2H": 2
+  },
+  "innerMessageTypes": {
+    "SCREEN_META": 1,
+    "FRAME_TILES": 2,
+    "CURSOR_POS": 3,
+    "PING": 4,
+    "PONG": 5,
+    "INPUT_ACK": 6,
+    "INPUT_CMD": 16
+  },
+  "inputAckStatus": {
+    "OK": 0,
+    "OUT_OF_BOUNDS": 1,
+    "RATE_LIMITED": 2,
+    "BLOCKED_BY_UIPI": 3,
+    "DESKTOP_UNAVAILABLE": 4,
+    "PARTIAL_ROLLED_BACK": 5,
+    "PARTIAL_RELEASE_PENDING": 6
+  },
+  "errorCodes": [
+    "E_PROTO_VERSION",
+    "E_RATE_LIMITED",
+    "E_PAIRING_CLOSED",
+    "E_PAIR_EXPIRED",
+    "E_PAIR_LOCKED",
+    "E_UNPAIRED_PEER",
+    "E_SIG_INVALID",
+    "E_CHALLENGE_EXPIRED",
+    "E_REPLAY_DETECTED",
+    "E_STALE_EPOCH",
+    "E_USER_REJECTED",
+    "E_APPROVAL_TIMEOUT",
+    "E_HOST_STOPPED",
+    "E_PAYLOAD_TOO_LARGE"
+  ]
+}

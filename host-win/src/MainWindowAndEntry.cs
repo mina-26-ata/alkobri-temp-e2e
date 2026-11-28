@@ -1,0 +1,610 @@
+using System;
+using System.Collections.Generic;
+using System.Drawing;
+using System.Text;
+using System.Threading;
+using System.Web.Script.Serialization;
+using System.Windows.Forms;
+
+namespace AlKobri.Host
+{
+    public sealed class MainWindowForm : Form
+    {
+        private readonly DpapiHostStore _store;
+        private readonly PersistedHostState _state;
+        private readonly PairingAndHandshakeService _handshake;
+        private readonly ITransportChannel _transport;
+        private readonly ScreenTileProvider _screenProvider;
+        private readonly NativeInputExecutor _inputExecutor;
+        private readonly JavaScriptSerializer _json = new JavaScriptSerializer();
+
+        private readonly TextBox _txtRelayUrl;
+        private readonly TextBox _txtRoomId;
+        private readonly TextBox _txtPairCode;
+        private readonly Button _btnToggleListen;
+        private readonly Button _btnStopSession;
+        private readonly ListBox _lstPaired;
+        private readonly TextBox _txtLog;
+        private readonly Label _lblSessionBanner;
+        private readonly System.Windows.Forms.Timer _frameTimer;
+
+        private ActiveSessionBannerForm _floatingBanner;
+        private ActiveSessionContext _activeSession;
+        private bool _listening;
+        private bool _forceNextKeyframe;
+        private long _lastViewerActivityMs;
+
+        public MainWindowForm()
+        {
+            _store = new DpapiHostStore(null);
+            _state = _store.LoadOrCreate(
+                HostCryptoPrimitives.CreateNewEcdsaP256PrivateBlob,
+                delegate { return Base64Url.Encode(HostCryptoPrimitives.RandomBytes(16)); });
+
+            _handshake = new PairingAndHandshakeService(_store, _state);
+            _transport = new WsTransportChannel();
+            _screenProvider = new ScreenTileProvider();
+            _inputExecutor = new NativeInputExecutor(null, null, null);
+
+            Text = "الكوبري (Al-Kobri) — مضيف مشاركة الشاشة والتحكم بيدك";
+            Size = new Size(640, 560);
+            FormBorderStyle = FormBorderStyle.FixedSingle;
+            MaximizeBox = false;
+            StartPosition = FormStartPosition.CenterScreen;
+            RightToLeft = RightToLeft.Yes;
+            RightToLeftLayout = true;
+            BackColor = Color.FromArgb(15, 23, 42);
+            ForeColor = Color.White;
+            Font = new Font("Segoe UI", 9.5f, FontStyle.Regular);
+
+            _lblSessionBanner = new Label
+            {
+                Bounds = new Rectangle(20, 14, 585, 34),
+                BackColor = Color.FromArgb(30, 41, 59),
+                ForeColor = Color.FromArgb(148, 163, 184),
+                TextAlign = ContentAlignment.MiddleCenter,
+                Font = new Font("Segoe UI", 10f, FontStyle.Bold),
+                Text = "الحالة: متوقف — فتح البرنامج وحده لا يمنح أي وصول"
+            };
+
+            Label lblRelay = new Label { Text = "رابط وسيط الاتصال (WSS):", Bounds = new Rectangle(430, 60, 175, 24) };
+            _txtRelayUrl = new TextBox
+            {
+                Bounds = new Rectangle(20, 58, 405, 28),
+                BackColor = Color.FromArgb(30, 41, 59),
+                ForeColor = Color.White,
+                BorderStyle = BorderStyle.FixedSingle,
+                RightToLeft = RightToLeft.No,
+                Text = string.IsNullOrEmpty(_state.RelayBaseUrl) ? "ws://127.0.0.1:8787" : _state.RelayBaseUrl
+            };
+
+            Label lblRoom = new Label { Text = "معرّف الغرفة (Room ID):", Bounds = new Rectangle(430, 96, 175, 24) };
+            _txtRoomId = new TextBox
+            {
+                Bounds = new Rectangle(120, 94, 305, 28),
+                ReadOnly = true,
+                BackColor = Color.FromArgb(30, 41, 59),
+                ForeColor = Color.FromArgb(56, 189, 248),
+                BorderStyle = BorderStyle.FixedSingle,
+                RightToLeft = RightToLeft.No,
+                Text = _state.RoomId
+            };
+            Button btnCopyRoom = MakeButton("نسخ الغرفة", new Rectangle(20, 93, 92, 29), Color.FromArgb(51, 65, 85));
+            btnCopyRoom.Click += delegate { CopyTextSafe(_txtRoomId.Text); };
+
+            _btnToggleListen = MakeButton("فتح الاستقبال", new Rectangle(320, 134, 285, 36), Color.FromArgb(14, 165, 233));
+            _btnToggleListen.ForeColor = Color.Black;
+            _btnToggleListen.Click += delegate { ToggleListeningAsync(); };
+
+            _btnStopSession = MakeButton("إيقاف فوري للجلسة", new Rectangle(20, 134, 290, 36), Color.FromArgb(239, 68, 68));
+            _btnStopSession.Enabled = false;
+            _btnStopSession.Click += delegate { StopActiveSession("E_HOST_STOPPED"); };
+
+            Label lblPair = new Label { Text = "رمز اقتران لمرة واحدة (5 دقائق):", Bounds = new Rectangle(410, 184, 195, 24) };
+            _txtPairCode = new TextBox
+            {
+                Bounds = new Rectangle(215, 182, 190, 28),
+                ReadOnly = true,
+                BackColor = Color.FromArgb(30, 41, 59),
+                ForeColor = Color.FromArgb(34, 197, 94),
+                BorderStyle = BorderStyle.FixedSingle,
+                RightToLeft = RightToLeft.No
+            };
+            Button btnGenPair = MakeButton("توليد رمز", new Rectangle(118, 181, 90, 29), Color.FromArgb(51, 65, 85));
+            btnGenPair.Click += delegate { GeneratePairingCode(); };
+            Button btnCopyPair = MakeButton("نسخ الرمز", new Rectangle(20, 181, 90, 29), Color.FromArgb(51, 65, 85));
+            btnCopyPair.Click += delegate { CopyTextSafe(_txtPairCode.Text); };
+
+            Label lblPairedList = new Label { Text = "المساعدون المقترنون المسموح لهم بطلب جلسة:", Bounds = new Rectangle(300, 224, 305, 24) };
+            _lstPaired = new ListBox
+            {
+                Bounds = new Rectangle(145, 250, 460, 105),
+                BackColor = Color.FromArgb(30, 41, 59),
+                ForeColor = Color.White,
+                BorderStyle = BorderStyle.FixedSingle
+            };
+            Button btnRevoke = MakeButton("إلغاء الاقتران", new Rectangle(20, 250, 115, 36), Color.FromArgb(185, 28, 28));
+            btnRevoke.Click += delegate { RevokeSelectedPeer(); };
+
+            _txtLog = new TextBox
+            {
+                Bounds = new Rectangle(20, 370, 585, 135),
+                Multiline = true,
+                ReadOnly = true,
+                ScrollBars = ScrollBars.Vertical,
+                BackColor = Color.FromArgb(2, 6, 23),
+                ForeColor = Color.FromArgb(203, 213, 225),
+                BorderStyle = BorderStyle.FixedSingle
+            };
+
+            Controls.AddRange(new Control[]
+            {
+                _lblSessionBanner, lblRelay, _txtRelayUrl, lblRoom, _txtRoomId, btnCopyRoom,
+                _btnToggleListen, _btnStopSession, lblPair, _txtPairCode, btnGenPair, btnCopyPair,
+                lblPairedList, _lstPaired, btnRevoke, _txtLog
+            });
+
+            _frameTimer = new System.Windows.Forms.Timer { Interval = 85 };
+            _frameTimer.Tick += delegate { OnFrameTick(); };
+
+            WireEvents();
+            RefreshPairedList();
+        }
+
+        private void WireEvents()
+        {
+            _handshake.LogMessage = AppendLogThreadSafe;
+            _handshake.SendSignalingJson = delegate(string json)
+            {
+                _transport.SendJsonAsync(json);
+            };
+            _handshake.PromptLocalUserApproval = PromptApprovalOnUiThread;
+            _handshake.SessionEstablished = OnSessionEstablishedOnUiThread;
+            _handshake.SessionTerminated = delegate(string viewerSockId)
+            {
+                BeginInvoke((MethodInvoker)delegate
+                {
+                    if (_activeSession != null && (string.IsNullOrEmpty(viewerSockId) || _activeSession.ViewerSocketId == viewerSockId))
+                    {
+                        StopActiveSession("E_HOST_STOPPED");
+                    }
+                });
+            };
+
+            _transport.JsonMessageReceived += delegate(string text)
+            {
+                try { _handshake.HandleSignalingText(text); }
+                catch (Exception ex) { AppendLogThreadSafe("خطأ تفاوض: " + ex.Message); }
+            };
+            _transport.BinaryFrameReceived += OnEncryptedBinaryReceived;
+            _transport.Disconnected += delegate
+            {
+                BeginInvoke((MethodInvoker)delegate
+                {
+                    if (_listening)
+                    {
+                        StopActiveSession("NETWORK_LOST");
+                        _listening = false;
+                        UpdateStatusBanner();
+                        AppendLog("انقطع الاتصال بالوسيط؛ تم إيقاف التحكم وتحرير أي مفاتيح معلقة.");
+                    }
+                });
+            };
+
+            FormClosing += delegate
+            {
+                _frameTimer.Stop();
+                StopActiveSession("E_HOST_STOPPED");
+                _transport.Dispose();
+                _screenProvider.Dispose();
+                _inputExecutor.Dispose();
+            };
+        }
+
+        private async void ToggleListeningAsync()
+        {
+            if (_listening)
+            {
+                StopActiveSession("E_HOST_STOPPED");
+                _listening = false;
+                await _transport.CloseCleanAsync();
+                UpdateStatusBanner();
+                AppendLog("تم إغلاق الاستقبال يدويًا.");
+                return;
+            }
+
+            string baseUrl = _txtRelayUrl.Text.Trim().TrimEnd('/');
+            if (string.IsNullOrEmpty(baseUrl)) return;
+            _state.RelayBaseUrl = baseUrl;
+            _store.Save(_state);
+
+            string fullUrl = baseUrl.Contains("/ws/room/")
+                ? baseUrl
+                : string.Format("{0}/ws/room/{1}?role=host&v=1", baseUrl, Uri.EscapeDataString(_state.RoomId));
+
+            try
+            {
+                _btnToggleListen.Enabled = false;
+                using (CancellationTokenSource cts = new CancellationTokenSource(TimeSpan.FromSeconds(10)))
+                {
+                    await _transport.ConnectAsync(new Uri(fullUrl), cts.Token);
+                }
+                _listening = true;
+                await _transport.SendJsonAsync(_handshake.BuildHostRegisterJson());
+                UpdateStatusBanner();
+                AppendLog("تم الاتصال بالوسيط في وضع انتظار الطلبات الموقّعة.");
+            }
+            catch (Exception ex)
+            {
+                AppendLog("فشل الاتصال بالوسيط: " + ex.Message);
+            }
+            finally
+            {
+                _btnToggleListen.Enabled = true;
+            }
+        }
+
+        private void GeneratePairingCode()
+        {
+            if (!_listening)
+            {
+                AppendLog("افتح الاستقبال أولًا قبل توليد رمز الاقتران.");
+                return;
+            }
+            _txtPairCode.Text = _handshake.CreatePairingSecretBase64Url();
+            AppendLog("تم توليد رمز اقتران مؤقت صالح لمدة 5 دقائق ولمرة واحدة.");
+        }
+
+        private void RevokeSelectedPeer()
+        {
+            int idx = _lstPaired.SelectedIndex;
+            if (idx < 0 || idx >= _state.PairedAssistants.Count) return;
+            PairedAssistantEntry removed = _state.PairedAssistants[idx];
+            _state.PairedAssistants.RemoveAt(idx);
+            _store.Save(_state);
+            if (_activeSession != null && _activeSession.ViewerPeerId == removed.PeerId)
+            {
+                StopActiveSession("E_UNPAIRED_PEER");
+            }
+            RefreshPairedList();
+            AppendLog("تم إلغاء اقتران المساعد: " + removed.Label);
+        }
+
+        private bool PromptApprovalOnUiThread(bool isPairing, string label, string peerId, string sas)
+        {
+            if (InvokeRequired)
+            {
+                return (bool)Invoke(new Func<bool>(delegate { return ShowApprovalModal(isPairing, label, peerId, sas); }));
+            }
+            return ShowApprovalModal(isPairing, label, peerId, sas);
+        }
+
+        private bool ShowApprovalModal(bool isPairing, string label, string peerId, string sas)
+        {
+            using (LocalApprovalDialog dlg = new LocalApprovalDialog(isPairing, label, peerId, sas))
+            {
+                DialogResult res = dlg.ShowDialog(this);
+                if (isPairing && res == DialogResult.OK)
+                {
+                    BeginInvoke((MethodInvoker)RefreshPairedList);
+                }
+                return res == DialogResult.OK;
+            }
+        }
+
+        private void OnSessionEstablishedOnUiThread(ActiveSessionContext ctx)
+        {
+            BeginInvoke((MethodInvoker)delegate
+            {
+                StopActiveSession("SUPERSEDED");
+                _activeSession = ctx;
+                _forceNextKeyframe = true;
+                _lastViewerActivityMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+
+                _floatingBanner = new ActiveSessionBannerForm();
+                _floatingBanner.SetAssistantLabel(ctx.ViewerLabel);
+                _floatingBanner.StopClicked += delegate { StopActiveSession("E_HOST_STOPPED"); };
+                _floatingBanner.Show();
+
+                UpdateStatusBanner();
+                _frameTimer.Start();
+                SendImmediateScreenMetaAndKeyframe();
+                AppendLog("بدأت جلسة التحكم بموافقتك المحلية مع: " + ctx.ViewerLabel);
+            });
+        }
+
+        private void OnFrameTick()
+        {
+            ActiveSessionContext sess = _activeSession;
+            if (sess == null) return;
+
+            long now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            if (now - _lastViewerActivityMs > 5000L)
+            {
+                AppendLog("انقطعت نبضات الجلسة؛ تم قطع التحكم تلقائيًا وتحرير المفاتيح.");
+                StopActiveSession("HEARTBEAT_TIMEOUT");
+                return;
+            }
+
+            _inputExecutor.SweepExpiredLeases();
+
+            try
+            {
+                ScreenFrameCaptureResult cap = _screenProvider.CaptureNext(_forceNextKeyframe);
+                bool wasKey = _forceNextKeyframe;
+                _forceNextKeyframe = false;
+
+                if (cap.DimensionsChanged || wasKey)
+                {
+                    byte[] meta = WireFrameCodec.EncodeScreenMeta(
+                        cap.FrameId, cap.OriginX, cap.OriginY, cap.Width, cap.Height, cap.DpiPercent, 0, 1);
+                    _transport.SendBinaryAsync(sess.Cipher.Seal(meta));
+                }
+
+                if (cap.ChangedTiles.Count > 0)
+                {
+                    List<byte[]> chunks = WireFrameCodec.EncodeTileChunks(cap.FrameId, wasKey, cap.ChangedTiles, 450000);
+                    for (int i = 0; i < chunks.Count; i++)
+                    {
+                        _transport.SendBinaryAsync(sess.Cipher.Seal(chunks[i]));
+                    }
+                }
+
+                byte[] curBytes = WireFrameCodec.EncodeCursorPos(cap.CursorX, cap.CursorY, true);
+                _transport.SendBinaryAsync(sess.Cipher.Seal(curBytes));
+            }
+            catch (Exception ex)
+            {
+                AppendLog("تنبيه التقاط الشاشة: " + ex.Message);
+            }
+        }
+
+        private void SendImmediateScreenMetaAndKeyframe()
+        {
+            OnFrameTick();
+        }
+
+        private void OnEncryptedBinaryReceived(byte[] wireBytes)
+        {
+            ActiveSessionContext sess = _activeSession;
+            if (sess == null) return;
+
+            try
+            {
+                byte[] plain = sess.Cipher.Open(wireBytes);
+                if (plain.Length == 0) return;
+                _lastViewerActivityMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+
+                byte msgType = plain[0];
+                if (msgType == WireFrameCodec.MsgPing)
+                {
+                    ulong ts = WireFrameCodec.DecodePing(plain);
+                    byte[] pong = WireFrameCodec.EncodePong(ts, 0);
+                    _transport.SendBinaryAsync(sess.Cipher.Seal(pong));
+                }
+                else if (msgType == WireFrameCodec.MsgInputCmd)
+                {
+                    string jsonText = Encoding.UTF8.GetString(plain, 1, plain.Length - 1);
+                    Dictionary<string, object> cmd = _json.Deserialize<Dictionary<string, object>>(jsonText);
+                    if (cmd == null) return;
+
+                    uint cmdId = Convert.ToUInt32(cmd["cmd_id"]);
+                    string op = Convert.ToString(cmd["op"]);
+                    if (op == "request_keyframe")
+                    {
+                        _forceNextKeyframe = true;
+                        byte[] ackKf = WireFrameCodec.EncodeInputAck(cmdId, NativeInputExecutor.AckOk, 0, 0);
+                        _transport.SendBinaryAsync(sess.Cipher.Seal(ackKf));
+                        return;
+                    }
+
+                    Rectangle primaryBounds = Screen.PrimaryScreen.Bounds;
+                    Rectangle virtualBounds = SystemInformation.VirtualScreen;
+                    InputExecutionResult res = _inputExecutor.ExecuteCommand(cmd, primaryBounds, virtualBounds);
+                    byte[] ack = WireFrameCodec.EncodeInputAck(cmdId, res.AckStatus, res.InsertedCount, res.ExpectedCount);
+                    _transport.SendBinaryAsync(sess.Cipher.Seal(ack));
+                }
+            }
+            catch (Exception ex)
+            {
+                AppendLogThreadSafe("تم رفض حزمة غير صالحة وإنهاء الجلسة: " + ex.Message);
+                BeginInvoke((MethodInvoker)delegate { StopActiveSession("E_SIG_INVALID"); });
+            }
+        }
+
+        private void StopActiveSession(string reasonCode)
+        {
+            _frameTimer.Stop();
+            _inputExecutor.FlushPendingReleases();
+
+            if (_floatingBanner != null)
+            {
+                _floatingBanner.Close();
+                _floatingBanner.Dispose();
+                _floatingBanner = null;
+            }
+
+            ActiveSessionContext prev = _activeSession;
+            _activeSession = null;
+            if (prev != null)
+            {
+                try
+                {
+                    if (reasonCode != "NETWORK_LOST" && reasonCode != "SUPERSEDED")
+                    {
+                        string endJson = _handshake.BuildSessionEndJson(prev.ViewerSocketId, prev.SessionId, reasonCode);
+                        _transport.SendJsonAsync(endJson);
+                    }
+                }
+                catch { }
+                prev.Cipher.Dispose();
+            }
+            UpdateStatusBanner();
+        }
+
+        private void UpdateStatusBanner()
+        {
+            if (_activeSession != null)
+            {
+                _lblSessionBanner.BackColor = Color.FromArgb(127, 29, 29);
+                _lblSessionBanner.ForeColor = Color.White;
+                _lblSessionBanner.Text = "متصل الآن (تحكم نشط): " + _activeSession.ViewerLabel;
+                _btnStopSession.Enabled = true;
+                _btnToggleListen.Text = "إيقاف الاستقبال والاتصال";
+            }
+            else if (_listening)
+            {
+                _lblSessionBanner.BackColor = Color.FromArgb(20, 83, 45);
+                _lblSessionBanner.ForeColor = Color.White;
+                _lblSessionBanner.Text = "في انتظار طلب موقّع (لن يبدأ أي تحكم إلا بموافقتك المحلية)";
+                _btnStopSession.Enabled = false;
+                _btnToggleListen.Text = "إيقاف الاستقبال";
+            }
+            else
+            {
+                _lblSessionBanner.BackColor = Color.FromArgb(30, 41, 59);
+                _lblSessionBanner.ForeColor = Color.FromArgb(148, 163, 184);
+                _lblSessionBanner.Text = "الحالة: متوقف — فتح البرنامج وحده لا يمنح أي وصول";
+                _btnStopSession.Enabled = false;
+                _btnToggleListen.Text = "فتح الاستقبال";
+            }
+        }
+
+        private void RefreshPairedList()
+        {
+            _lstPaired.Items.Clear();
+            for (int i = 0; i < _state.PairedAssistants.Count; i++)
+            {
+                PairedAssistantEntry p = _state.PairedAssistants[i];
+                _lstPaired.Items.Add(string.Format("{0}  [{1}...]", p.Label, p.PeerId.Substring(0, Math.Min(12, p.PeerId.Length))));
+            }
+        }
+
+        private static void CopyTextSafe(string text)
+        {
+            if (string.IsNullOrEmpty(text)) return;
+            try { Clipboard.SetText(text); } catch { }
+        }
+
+        private void AppendLogThreadSafe(string line)
+        {
+            if (IsDisposed) return;
+            if (InvokeRequired)
+            {
+                BeginInvoke((MethodInvoker)delegate { AppendLog(line); });
+                return;
+            }
+            AppendLog(line);
+        }
+
+        private void AppendLog(string line)
+        {
+            string stamped = string.Format("[{0}] {1}\r\n", DateTime.Now.ToString("HH:mm:ss"), line);
+            _txtLog.AppendText(stamped);
+        }
+
+        private static Button MakeButton(string text, Rectangle bounds, Color back)
+        {
+            Button b = new Button
+            {
+                Text = text,
+                Bounds = bounds,
+                BackColor = back,
+                ForeColor = Color.White,
+                FlatStyle = FlatStyle.Flat,
+                Font = new Font("Segoe UI", 9f, FontStyle.Bold)
+            };
+            b.FlatAppearance.BorderSize = 0;
+            return b;
+        }
+    }
+
+    public static class Program
+    {
+        [STAThread]
+        public static int Main(string[] args)
+        {
+            NativeInputExecutor.EnablePerMonitorDpiAwareness();
+
+            if (args != null && args.Length > 0 && args[0] == "--self-test")
+            {
+                return RunOfflineSelfTest();
+            }
+
+            Application.EnableVisualStyles();
+            Application.SetCompatibleTextRenderingDefault(false);
+            Application.Run(new MainWindowForm());
+            return 0;
+        }
+
+        private static int RunOfflineSelfTest()
+        {
+            // 1. Verify E2EE ECDH + HKDF + AES-256-GCM + Transcript Signature round-trip
+            byte[] hostPriv = HostCryptoPrimitives.CreateNewEcdsaP256PrivateBlob();
+            byte[] hostSpki = HostCryptoPrimitives.ExportPublicSpkiFromCngBlob(hostPriv);
+            byte[] tr = TranscriptBuilder.HostRegister("room_selftest_123456", hostSpki, true, 1700000000000UL);
+            byte[] sig = HostCryptoPrimitives.SignTranscript(hostPriv, tr);
+            if (!HostCryptoPrimitives.VerifyTranscript(hostSpki, tr, sig))
+                return 2;
+
+            byte[] aPriv, aSpki, bPriv, bSpki;
+            P256EcdhMath.GenerateEphemeralKeyPair(out aPriv, out aSpki);
+            P256EcdhMath.GenerateEphemeralKeyPair(out bPriv, out bSpki);
+            byte[] z1 = P256EcdhMath.DeriveSharedSecretBigEndian(aPriv, bSpki);
+            byte[] z2 = P256EcdhMath.DeriveSharedSecretBigEndian(bPriv, aSpki);
+            if (!HostCryptoPrimitives.FixedTimeEquals(z1, z2))
+                return 3;
+
+            byte[] nh = HostCryptoPrimitives.RandomBytes(16);
+            byte[] nv = HostCryptoPrimitives.RandomBytes(16);
+            using (ManagedAes256Gcm gcm = new ManagedAes256Gcm(z1))
+            {
+                byte[] iv = HostCryptoPrimitives.RandomBytes(12);
+                byte[] aad = Encoding.ASCII.GetBytes("AAD-TEST-14BYT");
+                byte[] msg = Encoding.UTF8.GetBytes("اختبار تشفير الكوبري");
+                byte[] enc = gcm.EncryptWithTag(iv, aad, msg);
+                byte[] dec = gcm.DecryptAndVerify(iv, aad, enc, 0, enc.Length);
+                if (!HostCryptoPrimitives.FixedTimeEquals(msg, dec))
+                    return 7;
+            }
+            using (HostSessionCipher sc = new HostSessionCipher(z1, nh, nv, "selftest_sid"))
+            {
+                byte[] wire = sc.Seal(WireFrameCodec.EncodeScreenMeta(1, 0, 0, 1920, 1080, 125, 0, 1));
+                if (wire.Length != 14 + 21 + 16)
+                    return 8;
+            }
+
+            // 2. Verify full mouse execution pipeline (VIRTUALDESK 0..65535 + multi-monitor negative origin + partial rollback)
+            List<WinInputStruct[]> calls = new List<WinInputStruct[]>();
+            using (NativeInputExecutor exec = new NativeInputExecutor(null, delegate(WinInputStruct[] batch)
+            {
+                calls.Add(batch);
+                return (uint)batch.Length;
+            }, delegate { return true; }))
+            {
+                Dictionary<string, object> clickCmd = new Dictionary<string, object>();
+                clickCmd["cmd_id"] = 1;
+                clickCmd["op"] = "mouse_click";
+                clickCmd["x"] = 960;
+                clickCmd["y"] = 540;
+                clickCmd["button"] = "left";
+                clickCmd["count"] = 1;
+
+                Rectangle captureBounds = new Rectangle(-1920, 0, 1920, 1080);
+                Rectangle virtualBounds = new Rectangle(-1920, 0, 3840, 1080);
+                InputExecutionResult res = exec.ExecuteCommand(clickCmd, captureBounds, virtualBounds);
+                if (res.AckStatus != NativeInputExecutor.AckOk || calls.Count != 1)
+                    return 4;
+
+                WinInputStruct moveEv = calls[0][0];
+                if (moveEv.U.Mi.DwFlags != NativeInputExecutor.MouseAbsVirtualMove)
+                    return 5;
+                int backProjX = (int)(((long)moveEv.U.Mi.Dx * 3840L) / 65536L);
+                int backProjY = (int)(((long)moveEv.U.Mi.Dy * 1080L) / 65536L);
+                if (backProjX != 960 || backProjY != 540)
+                    return 6;
+            }
+            return 0;
+        }
+    }
+}

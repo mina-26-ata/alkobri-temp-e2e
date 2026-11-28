@@ -1,0 +1,49 @@
+name: Isolated Windows Verification
+
+on:
+  workflow_dispatch:
+
+jobs:
+  verify:
+    runs-on: windows-2022
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build Al-Kobri Host and CI Helper
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          powershell -NoProfile -ExecutionPolicy Bypass -File .\host-win\build.ps1
+          .\dist\alkobri.exe --self-test
+          if ($LASTEXITCODE -ne 0) { throw "Self-test failed: $LASTEXITCODE" }
+
+          $csc = "C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
+          & $csc /nologo /target:exe /platform:x64 /optimize+ `
+            /out:.\dist\WinUiTestHelper.exe `
+            /r:System.dll /r:System.Core.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll /r:System.Web.Extensions.dll `
+            .\ci\WinUiTestHelper.cs
+          if ($LASTEXITCODE -ne 0) { throw "Helper build failed" }
+
+      - name: Run Protocol and Worker Unit Tests
+        shell: pwsh
+        run: |
+          node --test .\tests\protocol-and-crypto.test.mjs .\tests\worker-viewer-and-vectors.test.mjs
+
+      - name: Run Interactive Desktop Spike and E2E Check
+        shell: pwsh
+        run: |
+          $artDir = Join-Path (Get-Location).Path "ci-artifacts"
+          New-Item -ItemType Directory -Force -Path $artDir | Out-Null
+          $env:ALKOBRI_ARTIFACTS_DIR = $artDir
+          node .\ci\run-interactive-e2e.mjs
+
+      - name: Upload Test Evidence Artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: alkobri-e2e-evidence
+          path: |
+            ci-artifacts/*
+          retention-days: 5

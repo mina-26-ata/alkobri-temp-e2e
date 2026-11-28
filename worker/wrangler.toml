@@ -1,0 +1,16 @@
+name = "alkobri-relay"
+main = "src/index.mjs"
+compatibility_date = "2025-10-01"
+
+# Untrusted Signaling & E2EE Ciphertext Relay ONLY.
+# No static HTML/JS UI is served from the cloud (UI runs locally on Assistant's side).
+
+[durable_objects]
+bindings = [
+  { name = "ROOMS", class_name = "RoomDurableObject" }
+]
+
+# Cloudflare Workers Free Plan requires SQLite-backed Durable Objects (`new_sqlite_classes`).
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["RoomDurableObject"]

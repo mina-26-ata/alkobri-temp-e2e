@@ -1,0 +1,138 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta
+    http-equiv="Content-Security-Policy"
+    content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src ws: wss:; img-src 'self' blob: data:; object-src 'none'; base-uri 'none';"
+  />
+  <title>الكوبري — واجهة التحكم المحلية الموثوقة</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #0b1120;
+      --panel: #1e293b;
+      --border: #334155;
+      --accent: #38bdf8;
+      --danger: #ef4444;
+      --ok: #22c55e;
+      --text: #f8fafc;
+      --muted: #94a3b8;
+    }
+    * { box-sizing: border-box; font-family: "Segoe UI", Tahoma, sans-serif; }
+    body { margin: 0; background: var(--bg); color: var(--text); display: flex; flex-direction: column; min-height: 100vh; }
+    header {
+      background: var(--panel);
+      border-bottom: 1px solid var(--border);
+      padding: 8px 14px;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      align-items: center;
+      justify-content: space-between;
+    }
+    .badge { padding: 4px 10px; border-radius: 999px; font-size: 12px; background: #0f172a; border: 1px solid var(--border); }
+    .controls-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      padding: 8px 14px;
+      background: #131c2e;
+      border-bottom: 1px solid var(--border);
+      align-items: center;
+    }
+    input, select, button {
+      background: #0f172a;
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 6px 10px;
+      font-size: 13px;
+    }
+    button { cursor: pointer; background: #1e293b; }
+    button:hover { border-color: var(--accent); }
+    button.primary { background: var(--accent); color: #082f49; font-weight: 600; border-color: transparent; }
+    button.danger { background: var(--danger); color: #fff; font-weight: 600; border-color: transparent; }
+    #error-banner {
+      display: none;
+      padding: 8px 14px;
+      background: #7f1d1d;
+      color: #fecaca;
+      border-bottom: 1px solid #ef4444;
+      font-size: 13px;
+    }
+    main { flex: 1; display: flex; align-items: center; justify-content: center; padding: 10px; overflow: auto; }
+    #remote-screen {
+      background: #020617;
+      border: 1px solid var(--border);
+      max-width: 100%;
+      max-height: calc(100vh - 205px);
+      aspect-ratio: 16 / 9;
+      cursor: crosshair;
+      touch-action: none;
+      outline: none;
+    }
+    #remote-screen:focus { border-color: var(--accent); }
+  </style>
+</head>
+<body>
+  <header>
+    <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
+      <strong>الكوبري (Al-Kobri)</strong>
+      <span class="badge" id="assistant-id-badge" data-testid="assistant-id-badge">هوية المساعد: ...</span>
+      <span class="badge" id="transport-badge" data-testid="transport-badge">المسار: غير متصل</span>
+    </div>
+    <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
+      <span
+        class="badge"
+        id="session-telemetry"
+        data-testid="session-telemetry"
+        data-session-state="DISCONNECTED"
+        data-frame-id="0"
+        data-screen-width="0"
+        data-screen-height="0"
+        data-last-ack=""
+      >الحالة: غير متصل</span>
+      <span class="badge" id="sas-badge" data-testid="sas-badge">SAS: ------</span>
+      <button id="btn-copy-sas" data-testid="btn-copy-sas" type="button">نسخ SAS</button>
+      <button id="btn-disconnect" data-testid="btn-disconnect" class="danger" type="button">إنهاء الجلسة</button>
+    </div>
+  </header>
+
+  <div id="error-banner" data-testid="error-banner" role="alert"></div>
+
+  <section class="controls-row" aria-label="إدارة الاقتران والاتصال">
+    <select id="sel-paired-rooms" data-testid="sel-paired-rooms" title="الأجهزة المقترنة محفوظًا">
+      <option value="">— اختر جهازًا مقترنًا سابقًا —</option>
+    </select>
+    <button id="btn-forget-room" data-testid="btn-forget-room" type="button">حذف الاقتران المحدد</button>
+    <input id="inp-ws-base" data-testid="inp-ws-base" type="text" placeholder="wss://alkobri-relay.example.workers.dev" style="min-width:250px;" />
+    <input id="inp-room-id" data-testid="inp-room-id" type="text" placeholder="معرّف الغرفة (Room ID)" style="min-width:180px;" />
+    <button id="btn-copy-room" data-testid="btn-copy-room" type="button">نسخ الغرفة</button>
+    <input id="inp-pair-secret" data-testid="inp-pair-secret" type="password" placeholder="رمز الاقتران المؤقت (للاقتران الأول فقط)" style="min-width:210px;" />
+    <button id="btn-pair" data-testid="btn-pair" class="primary" type="button">اقتران أولي وحفظ</button>
+    <button id="btn-connect-session" data-testid="btn-connect-session" class="primary" type="button">بدء جلسة (بموافقتك المحلية)</button>
+  </section>
+
+  <section class="controls-row" aria-label="شريط أوامر النظام والكتابة الذرّية">
+    <button type="button" data-chord="MetaLeft" data-testid="chord-win">Start (Win)</button>
+    <button type="button" data-chord="win+KeyD" data-testid="chord-win-d">Win+D</button>
+    <button type="button" data-chord="win+KeyE" data-testid="chord-win-e">Win+E</button>
+    <button type="button" data-chord="win+KeyR" data-testid="chord-win-r">Win+R</button>
+    <button type="button" data-chord="alt+Tab" data-testid="chord-alt-tab">Alt+Tab</button>
+    <button type="button" data-chord="Enter" data-testid="chord-enter">Enter</button>
+    <button type="button" data-chord="Escape" data-testid="chord-esc">Esc</button>
+    <button type="button" data-chord="PrintScreen" data-testid="chord-prtsc">Print Screen</button>
+    <input id="inp-unicode-text" data-testid="inp-unicode-text" type="text" placeholder="اكتب نصًا عربيًا/إنجليزيًا لإرساله ذرّيًا..." style="min-width:220px;" />
+    <button id="btn-send-text" data-testid="btn-send-text" type="button">إرسال النص</button>
+    <button id="btn-refresh-frame" data-testid="btn-refresh-frame" type="button">تحديث الشاشة</button>
+  </section>
+
+  <main>
+    <canvas id="remote-screen" data-testid="remote-screen" width="1280" height="720" tabindex="0"></canvas>
+  </main>
+
+  <script type="module" src="./app.mjs"></script>
+</body>
+</html>

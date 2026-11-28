@@ -1,0 +1,162 @@
+using System;
+using System.IO;
+using System.Net.WebSockets;
+using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
+
+namespace AlKobri.Host
+{
+    public interface ITransportChannel : IDisposable
+    {
+        event Action<string> JsonMessageReceived;
+        event Action<byte[]> BinaryFrameReceived;
+        event Action Disconnected;
+
+        Task ConnectAsync(Uri uri, CancellationToken ct);
+        Task SendJsonAsync(string jsonText);
+        Task SendBinaryAsync(byte[] payload);
+        Task CloseCleanAsync();
+    }
+
+    /// <summary>
+    /// Standard TLS 1.2+ outbound WebSocket client wrapper (`System.Net.WebSockets.ClientWebSocket`).
+    /// </summary>
+    public sealed class WsTransportChannel : ITransportChannel
+    {
+        private ClientWebSocket _ws;
+        private CancellationTokenSource _loopCts;
+        private readonly SemaphoreSlim _sendLock = new SemaphoreSlim(1, 1);
+
+        public event Action<string> JsonMessageReceived;
+        public event Action<byte[]> BinaryFrameReceived;
+        public event Action Disconnected;
+
+        public async Task ConnectAsync(Uri uri, CancellationToken ct)
+        {
+            await CloseCleanAsync().ConfigureAwait(false);
+            System.Net.ServicePointManager.SecurityProtocol |= System.Net.SecurityProtocolType.Tls12;
+
+            _ws = new ClientWebSocket();
+            _ws.Options.KeepAliveInterval = TimeSpan.FromSeconds(20);
+            await _ws.ConnectAsync(uri, ct).ConfigureAwait(false);
+
+            _loopCts = new CancellationTokenSource();
+            Task unused = Task.Run(() => ReadLoopAsync(_ws, _loopCts.Token));
+        }
+
+        public async Task SendJsonAsync(string jsonText)
+        {
+            byte[] data = Encoding.UTF8.GetBytes(jsonText);
+            await SendRawAsync(data, WebSocketMessageType.Text).ConfigureAwait(false);
+        }
+
+        public async Task SendBinaryAsync(byte[] payload)
+        {
+            await SendRawAsync(payload, WebSocketMessageType.Binary).ConfigureAwait(false);
+        }
+
+        private async Task SendRawAsync(byte[] data, WebSocketMessageType msgType)
+        {
+            ClientWebSocket sock = _ws;
+            if (sock == null || sock.State != WebSocketState.Open) return;
+
+            await _sendLock.WaitAsync().ConfigureAwait(false);
+            try
+            {
+                if (sock.State == WebSocketState.Open)
+                {
+                    ArraySegment<byte> seg = new ArraySegment<byte>(data);
+                    await sock.SendAsync(seg, msgType, true, CancellationToken.None).ConfigureAwait(false);
+                }
+            }
+            finally
+            {
+                _sendLock.Release();
+            }
+        }
+
+        private async Task ReadLoopAsync(ClientWebSocket sock, CancellationToken ct)
+        {
+            byte[] buf = new byte[65536];
+            try
+            {
+                while (!ct.IsCancellationRequested && sock.State == WebSocketState.Open)
+                {
+                    using (MemoryStream ms = new MemoryStream())
+                    {
+                        WebSocketReceiveResult res;
+                        do
+                        {
+                            res = await sock.ReceiveAsync(new ArraySegment<byte>(buf), ct).ConfigureAwait(false);
+                            if (res.MessageType == WebSocketMessageType.Close)
+                            {
+                                RaiseDisconnected();
+                                return;
+                            }
+                            if (res.Count > 0)
+                            {
+                                ms.Write(buf, 0, res.Count);
+                                if (ms.Length > HostSessionCipher.MaxWirePacketBytes + 65536)
+                                    throw new InvalidDataException("Frame exceeds max allowed bytes");
+                            }
+                        } while (!res.EndOfMessage);
+
+                        byte[] full = ms.ToArray();
+                        if (res.MessageType == WebSocketMessageType.Text)
+                        {
+                            Action<string> h = JsonMessageReceived;
+                            if (h != null) h(Encoding.UTF8.GetString(full));
+                        }
+                        else if (res.MessageType == WebSocketMessageType.Binary)
+                        {
+                            Action<byte[]> hb = BinaryFrameReceived;
+                            if (hb != null) hb(full);
+                        }
+                    }
+                }
+            }
+            catch
+            {
+                // Socket closed or network dropped
+            }
+            RaiseDisconnected();
+        }
+
+        private void RaiseDisconnected()
+        {
+            Action h = Disconnected;
+            if (h != null) h();
+        }
+
+        public async Task CloseCleanAsync()
+        {
+            if (_loopCts != null)
+            {
+                _loopCts.Cancel();
+                _loopCts.Dispose();
+                _loopCts = null;
+            }
+            ClientWebSocket sock = _ws;
+            _ws = null;
+            if (sock != null)
+            {
+                try
+                {
+                    if (sock.State == WebSocketState.Open)
+                    {
+                        await sock.CloseAsync(WebSocketCloseStatus.NormalClosure, "Closed", CancellationToken.None).ConfigureAwait(false);
+                    }
+                }
+                catch { }
+                sock.Dispose();
+            }
+        }
+
+        public void Dispose()
+        {
+            CloseCleanAsync().GetAwaiter().GetResult();
+            _sendLock.Dispose();
+        }
+    }
+}
