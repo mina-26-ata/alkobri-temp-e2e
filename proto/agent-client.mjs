@@ -132,7 +132,7 @@ export class AutomatedAssistantClient {
     });
     this._setState("AWAITING_HOST_PAIR_APPROVAL");
 
-    const confirmPromise = this._waitForMessage(["pair_confirm"]);
+    const confirmPromise = this._waitForMessage(["pair_confirm"], 70000);
     this.socket.sendJson({
       type: "pair_request",
       v: 1,
@@ -197,7 +197,7 @@ export class AutomatedAssistantClient {
     const sig = await signTranscript(this.identityKeyPair.privateKey, reqTranscript);
 
     this._setState("AWAITING_HOST_SESSION_APPROVAL");
-    const approvedPromise = this._waitForMessage(["session_approved"]);
+    const approvedPromise = this._waitForMessage(["session_approved"], 70000);
     this.socket.sendJson({
       type: "session_request",
       v: 1,
@@ -529,16 +529,35 @@ export class AutomatedAssistantClient {
     const fullCmd = { cmd_id: cmdId, ...partialCmd };
     const encoded = encodeInputCommand(fullCmd);
     const ackPromise = new Promise((resolve, reject) => {
-      this._pendingAcks.set(cmdId, { resolve, reject });
+      const timer = setTimeout(() => {
+        this._pendingAcks.delete(cmdId);
+        reject(new ProtocolError("E_TIMEOUT", `No INPUT_ACK for cmd ${cmdId} within 10s`));
+      }, 10000);
+      this._pendingAcks.set(cmdId, {
+        resolve: (a) => { clearTimeout(timer); resolve(a); },
+        reject: (e) => { clearTimeout(timer); reject(e); },
+      });
     });
     const sealed = await this.cipher.seal(encoded);
     this._sendEncryptedWire(sealed);
     return ackPromise;
   }
 
-  _waitForMessage(types) {
+  // Every wait is bounded so a silent peer can never hang the controller forever.
+  // Pair/session waits use 70s because the host's local consent dialog can stay open for 45s.
+  _waitForMessage(types, timeoutMs = 20000) {
     return new Promise((resolve, reject) => {
-      this._pendingWaiters.push({ types, resolve, reject });
+      const entry = {
+        types,
+        resolve: (m) => { clearTimeout(timer); resolve(m); },
+        reject: (e) => { clearTimeout(timer); reject(e); },
+      };
+      const timer = setTimeout(() => {
+        const i = this._pendingWaiters.indexOf(entry);
+        if (i >= 0) this._pendingWaiters.splice(i, 1);
+        reject(new ProtocolError("E_TIMEOUT", `Timed out waiting for ${types.join("/")} after ${timeoutMs}ms`));
+      }, timeoutMs);
+      this._pendingWaiters.push(entry);
     });
   }
 
