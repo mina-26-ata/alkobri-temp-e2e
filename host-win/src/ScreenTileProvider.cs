@@ -67,7 +67,14 @@ namespace AlKobri.Host
             using (Graphics g = Graphics.FromImage(_frameBitmap))
             {
                 g.CopyFromScreen(bounds.X, bounds.Y, 0, 0, bounds.Size, CopyPixelOperation.SourceCopy);
-                ushort dpi = (ushort)Math.Round((g.DpiX / 96.0) * 100.0);
+                ushort dpi = 100;
+                try
+                {
+                    // Graphics.FromImage(bitmap).DpiX is the bitmap's 96 dpi, not the screen's.
+                    using (Graphics sg = Graphics.FromHwnd(IntPtr.Zero))
+                        dpi = (ushort)Math.Round((sg.DpiX / 96.0) * 100.0);
+                }
+                catch { }
 
                 List<ScreenTileRecord> dirty = ExtractDirtyTiles(forceKeyframe);
                 Point cur = Cursor.Position;
