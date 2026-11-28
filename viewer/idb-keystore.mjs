@@ -28,16 +28,24 @@ export class AssistantKeyStore {
       return this._memIdentity;
     }
 
-    const db = await this._openDb();
-    const existing = await this._txGet(db, STORE_IDENTITY, "default");
-    if (existing && existing.keyPair && existing.viewerPubSpkiBytes) {
+    try {
+      const db = await this._openDb();
+      const existing = await this._txGet(db, STORE_IDENTITY, "default");
+      if (existing && existing.keyPair && existing.viewerPubSpkiBytes) {
+        db.close();
+        return existing;
+      }
+      const fresh = await this._generateFreshRecord();
+      await this._txPut(db, STORE_IDENTITY, fresh);
       db.close();
-      return existing;
+      return fresh;
+    } catch {
+      this.idb = null;
+      if (!this._memIdentity) {
+        this._memIdentity = await this._generateFreshRecord();
+      }
+      return this._memIdentity;
     }
-    const fresh = await this._generateFreshRecord();
-    await this._txPut(db, STORE_IDENTITY, fresh);
-    db.close();
-    return fresh;
   }
 
   async resetIdentity() {
@@ -66,20 +74,29 @@ export class AssistantKeyStore {
       this._memPaired.set(roomId, record);
       return record;
     }
-    const db = await this._openDb();
-    await this._txPut(db, STORE_PAIRED, record);
-    db.close();
-    return record;
+    try {
+      const db = await this._openDb();
+      await this._txPut(db, STORE_PAIRED, record);
+      db.close();
+      return record;
+    } catch {
+      this._memPaired.set(roomId, record);
+      return record;
+    }
   }
 
   async listPairedRooms() {
     if (!this.idb) {
       return [...this._memPaired.values()];
     }
-    const db = await this._openDb();
-    const all = await this._txGetAll(db, STORE_PAIRED);
-    db.close();
-    return all;
+    try {
+      const db = await this._openDb();
+      const all = await this._txGetAll(db, STORE_PAIRED);
+      db.close();
+      return all;
+    } catch {
+      return [...this._memPaired.values()];
+    }
   }
 
   async removePairedRoom(roomId) {

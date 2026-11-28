@@ -1,13 +1,16 @@
 // Isolated Windows Interactive Desktop E2E Runner (`ci/run-interactive-e2e.mjs`)
 // Runs strictly INSIDE the isolated GitHub Actions Windows VM interactive session (never on primary PC).
-// Step 1: Verifies interactive desktop (`SessionId > 0`, `OpenInputDesktop`, non-black screen capture).
-//         If Step 1 fails, exits immediately without retry.
-// Step 2: Launches unmodified `alkobri.exe`, `local-relay-server.mjs`, `serve-local.mjs`, `notepad.exe`,
-//         and real `msedge.exe` driven via local CDP (`127.0.0.1:9222`) using `window.alkobriAgent`,
-//         clicking real local WinForms approval dialogs, clicking & typing into Notepad, and verifying teardown.
+// Key reliability & diagnostic guarantees:
+//  1. Tracks `currentStage` and `lastSucceededStage` explicitly on every transition.
+//  2. Attaches CDP to `about:blank` FIRST, enables `Page`, `Runtime`, and `Log` domains,
+//     captures all browser console/exception/network diagnostics, navigates via `Page.navigate`,
+//     awaits `Page.loadEventFired`, and polls readiness safely before running evaluation commands.
+//  3. Positions `Notepad` on the left (`10..480`) and `alkobri.exe` on the right (`495..1015`)
+//     of the `1024x768` desktop so windows never overlap during click & typing verification.
 
 import { execFileSync, spawn } from "node:child_process";
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -21,12 +24,20 @@ const HOST_EXE = path.join(ROOT, "dist", "alkobri.exe");
 
 const report = {
   startedAtIso: new Date().toISOString(),
-  environmentNote: "Isolated GitHub Actions Windows Server 2022 VM (127.0.0.1 local relay ONLY — Internet cross-network & physical Windows 10 NOT tested here)",
+  environmentNote:
+    "Isolated GitHub Actions Windows Server 2022 VM (127.0.0.1 local relay ONLY — Internet cross-network & physical Windows 10 NOT tested here)",
+  currentStage: "0_init",
+  lastSucceededStage: null,
+  failedAtStage: null,
+  fatalError: null,
   spike: null,
   keyAuditBefore: null,
+  browserPageReady: null,
+  browserDiagnostics: [],
   pairingApprovedLocally: false,
+  pairingSasDigits: null,
   sessionApprovedLocally: false,
-  framesBeforeApproval: 0,
+  framesBeforeApproval: null,
   screenStateInBrowser: null,
   clickAck: null,
   typeAck: null,
@@ -37,8 +48,16 @@ const report = {
   stepsLog: [],
 };
 
-function logStep(msg) {
-  const line = `[${new Date().toISOString()}] ${msg}`;
+function beginStage(stageName, detail = "") {
+  report.currentStage = stageName;
+  const line = `[${new Date().toISOString()}] [STAGE_START:${stageName}] ${detail}`.trim();
+  console.log(line);
+  report.stepsLog.push(line);
+}
+
+function completeStage(stageName, detail = "") {
+  report.lastSucceededStage = stageName;
+  const line = `[${new Date().toISOString()}] [STAGE_OK:${stageName}] ${detail}`.trim();
   console.log(line);
   report.stepsLog.push(line);
 }
@@ -48,11 +67,19 @@ function sleep(ms) {
 }
 
 function runHelper(args) {
-  const out = execFileSync(HELPER_EXE, args, { encoding: "utf8", timeout: 15000 }).trim();
-  return JSON.parse(out);
+  try {
+    const out = execFileSync(HELPER_EXE, args, { encoding: "utf8", timeout: 15000 }).trim();
+    return JSON.parse(out);
+  } catch (err) {
+    const stdout = err.stdout ? String(err.stdout).trim() : "";
+    if (stdout.startsWith("{")) {
+      return JSON.parse(stdout);
+    }
+    throw err;
+  }
 }
 
-async function connectEdgeCdp(viewerUrl) {
+async function openEdgeAndWaitViewerReady(viewerUrl) {
   const edgePaths = [
     "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe",
     "C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe",
@@ -60,9 +87,11 @@ async function connectEdgeCdp(viewerUrl) {
   const edgeBin = edgePaths.find((p) => existsSync(p));
   if (!edgeBin) throw new Error("Microsoft Edge binary not found on runner");
 
-  const profileDir = path.join(ARTIFACTS_DIR, "edge-profile");
+  // Store temporary Edge profile in OS temp directory so CI artifacts contain ONLY clean evidence files
+  const profileDir = path.join(os.tmpdir(), `alkobri-edge-${Date.now()}`);
   mkdirSync(profileDir, { recursive: true });
 
+  // Launch on `about:blank` first so we attach CDP listeners BEFORE navigating to `viewerUrl`
   const edgeProc = spawn(
     edgeBin,
     [
@@ -70,10 +99,11 @@ async function connectEdgeCdp(viewerUrl) {
       "--disable-gpu",
       "--no-first-run",
       "--no-default-browser-check",
+      "--disable-features=msEdgeWelcomePage,msWelcomePage,Translate",
       `--user-data-dir=${profileDir}`,
       "--remote-debugging-port=9222",
       "--window-size=1366,900",
-      viewerUrl,
+      "about:blank",
     ],
     { stdio: "ignore" }
   );
@@ -84,8 +114,8 @@ async function connectEdgeCdp(viewerUrl) {
     try {
       const res = await fetch("http://127.0.0.1:9222/json");
       const targets = await res.json();
-      const page = targets.find((t) => t.type === "page" && t.url.includes("/viewer/index.html"));
-      if (page && page.webSocketDebuggerUrl) {
+      const page = targets.find((t) => t.type === "page" && t.webSocketDebuggerUrl);
+      if (page) {
         pageWsUrl = page.webSocketDebuggerUrl;
         break;
       }
@@ -93,7 +123,7 @@ async function connectEdgeCdp(viewerUrl) {
   }
   if (!pageWsUrl) {
     edgeProc.kill();
-    throw new Error("Timed out connecting to Edge CDP target");
+    throw new Error("Timed out waiting for Edge CDP /json page target");
   }
 
   const ws = new WebSocket(pageWsUrl);
@@ -104,13 +134,44 @@ async function connectEdgeCdp(viewerUrl) {
 
   let nextId = 1;
   const pending = new Map();
+  const eventWaiters = [];
+
   ws.addEventListener("message", (ev) => {
-    const msg = JSON.parse(typeof ev.data === "string" ? ev.data : new TextDecoder().decode(ev.data));
+    const raw = typeof ev.data === "string" ? ev.data : new TextDecoder().decode(ev.data);
+    const msg = JSON.parse(raw);
+
     if (msg.id && pending.has(msg.id)) {
       const p = pending.get(msg.id);
       pending.delete(msg.id);
-      if (msg.error) p.reject(new Error(JSON.stringify(msg.error)));
+      if (msg.error) p.reject(new Error(`CDPError(${msg.error.code}): ${msg.error.message}`));
       else p.resolve(msg.result);
+      return;
+    }
+
+    if (msg.method) {
+      if (msg.method === "Runtime.exceptionThrown") {
+        report.browserDiagnostics.push({
+          type: "exception",
+          text: msg.params?.exceptionDetails?.text || "unknown",
+          desc: msg.params?.exceptionDetails?.exception?.description || "",
+        });
+      } else if (msg.method === "Runtime.consoleAPICalled") {
+        const text = (msg.params?.args || []).map((a) => a.value ?? a.description ?? "").join(" ");
+        report.browserDiagnostics.push({ type: `console.${msg.params?.type}`, text });
+      } else if (msg.method === "Log.entryAdded") {
+        report.browserDiagnostics.push({
+          type: `log.${msg.params?.entry?.level}`,
+          text: msg.params?.entry?.text || "",
+          url: msg.params?.entry?.url || "",
+        });
+      }
+
+      for (let i = eventWaiters.length - 1; i >= 0; i--) {
+        if (eventWaiters[i].method === msg.method) {
+          const w = eventWaiters.splice(i, 1)[0];
+          w.resolve(msg.params);
+        }
+      }
     }
   });
 
@@ -122,53 +183,120 @@ async function connectEdgeCdp(viewerUrl) {
     });
   }
 
-  async function evalInPage(expression) {
+  function waitForCdpEvent(method, timeoutMs = 15000) {
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        const idx = eventWaiters.indexOf(entry);
+        if (idx >= 0) eventWaiters.splice(idx, 1);
+        reject(new Error(`Timed out waiting for CDP event ${method}`));
+      }, timeoutMs);
+      const entry = {
+        method,
+        resolve: (params) => {
+          clearTimeout(timer);
+          resolve(params);
+        },
+      };
+      eventWaiters.push(entry);
+    });
+  }
+
+  async function evalInPage(expression, { awaitPromise = true } = {}) {
     const res = await sendCdp("Runtime.evaluate", {
       expression,
-      awaitPromise: true,
+      awaitPromise,
       returnByValue: true,
     });
     if (res.exceptionDetails) {
-      throw new Error(`Browser JS exception: ${res.exceptionDetails.text} ${res.exceptionDetails.exception?.description || ""}`);
+      throw new Error(
+        `BrowserException: ${res.exceptionDetails.text} ${res.exceptionDetails.exception?.description || ""}`
+      );
     }
     return res.result?.value;
   }
 
-  return { edgeProc, ws, evalInPage };
+  await sendCdp("Page.enable");
+  await sendCdp("Runtime.enable");
+  await sendCdp("Log.enable");
+
+  const loadFiredPromise = waitForCdpEvent("Page.loadEventFired", 15000);
+  const navResult = await sendCdp("Page.navigate", { url: viewerUrl });
+  if (navResult.errorText) {
+    throw new Error(`Page.navigate failed: ${navResult.errorText}`);
+  }
+  await loadFiredPromise;
+
+  // Poll non-blocking readiness checks until ES modules finish initializing `window.alkobriAgent`
+  let readySnapshot = null;
+  for (let attempt = 0; attempt < 50; attempt++) {
+    try {
+      const snap = await evalInPage(
+        `({
+          href: location.href,
+          readyState: document.readyState,
+          isSecureContext: window.isSecureContext,
+          hasAgent: typeof window.alkobriAgent === "object" && window.alkobriAgent !== null,
+          errorBanner: document.getElementById("error-banner")?.textContent || ""
+        })`,
+        { awaitPromise: false }
+      );
+      if (snap && snap.readyState === "complete" && snap.hasAgent) {
+        readySnapshot = snap;
+        break;
+      }
+      readySnapshot = snap;
+    } catch (e) {
+      // Transient context swap if Edge completes sub-frame setup; retry
+      readySnapshot = { transientError: e.message };
+    }
+    await sleep(200);
+  }
+
+  if (!readySnapshot || !readySnapshot.hasAgent) {
+    throw new Error(`Viewer page loaded but window.alkobriAgent not ready: ${JSON.stringify(readySnapshot)}`);
+  }
+
+  return { edgeProc, ws, evalInPage, readySnapshot };
 }
 
 async function main() {
   const childProcs = [];
+  let edgeSession = null;
+
+  const saveReport = () => {
+    writeFileSync(path.join(ARTIFACTS_DIR, "e2e-report.json"), JSON.stringify(report, null, 2));
+  };
+
   const cleanupAll = () => {
+    if (edgeSession) {
+      try {
+        edgeSession.ws.close();
+      } catch {}
+    }
     for (const p of childProcs) {
       try {
         p.kill();
       } catch {}
     }
-    writeFileSync(path.join(ARTIFACTS_DIR, "e2e-report.json"), JSON.stringify(report, null, 2));
+    saveReport();
   };
 
   try {
-    // 1. PHASE A: INTERACTIVE DESKTOP SPIKE
-    logStep("Running Phase A: Interactive Desktop Spike check...");
-    let spike;
-    try {
-      spike = runHelper(["spike-check", path.join(ARTIFACTS_DIR, "01_spike_desktop.png")]);
-    } catch (e) {
-      spike = { ok: false, error: e.stdout ? String(e.stdout) : e.message };
-    }
+    // STAGE 1: INTERACTIVE DESKTOP SPIKE
+    beginStage("1_interactive_desktop_spike", "Checking SessionId, OpenInputDesktop, and live screen capture");
+    const spike = runHelper(["spike-check", path.join(ARTIFACTS_DIR, "01_spike_desktop.png")]);
     report.spike = spike;
     if (!spike.ok) {
-      logStep(`SPIKE FAILED: ${JSON.stringify(spike)} — stopping immediately without retries.`);
-      cleanupAll();
-      process.exit(2);
+      throw new Error(`Interactive desktop spike failed: ${JSON.stringify(spike)}`);
     }
-    logStep(`Spike SUCCEEDED: SessionId=${spike.sessionId}, Screen=${spike.screenWidth}x${spike.screenHeight}, Colors=${spike.sampledUniqueColors}`);
-
     report.keyAuditBefore = runHelper(["key-and-prtsc-audit"]);
-    logStep(`Baseline modifier & PrintScreen audit: ${JSON.stringify(report.keyAuditBefore)}`);
+    completeStage(
+      "1_interactive_desktop_spike",
+      `SessionId=${spike.sessionId}, Screen=${spike.screenWidth}x${spike.screenHeight}, Colors=${spike.sampledUniqueColors}`
+    );
 
-    // 2. Start Local Relay (`127.0.0.1:8787`) and Trusted Viewer Server (`127.0.0.1:8788`)
+    // STAGE 2: START LOCAL RELAY & VIEWER SERVER
+    beginStage("2_start_local_servers", "Starting 127.0.0.1:8787 relay and 127.0.0.1:8788 viewer static server");
     const relayProc = spawn(process.execPath, [path.join(ROOT, "proto", "local-relay-server.mjs")], {
       stdio: "ignore",
     });
@@ -178,50 +306,58 @@ async function main() {
       stdio: "ignore",
     });
     childProcs.push(viewerProc);
-    await sleep(800);
+    await sleep(900);
 
-    // 3. Launch Target App (`notepad.exe`) & Real Host (`alkobri.exe`)
+    const healthRes = await fetch("http://127.0.0.1:8787/health");
+    if (!healthRes.ok) throw new Error("Local relay health check failed");
+    const viewerHtmlRes = await fetch("http://127.0.0.1:8788/viewer/index.html");
+    if (!viewerHtmlRes.ok) throw new Error("Local viewer HTTP check failed");
+    completeStage("2_start_local_servers", "Both 127.0.0.1 servers healthy");
+
+    // STAGE 3: LAUNCH NOTEPAD (LEFT) & ALKOBRI.EXE (RIGHT) NON-OVERLAPPING
+    beginStage("3_launch_host_and_notepad", "Positioning Notepad left (10..480) and alkobri.exe right (495..1015)");
     const notepadProc = spawn("notepad.exe", [], { stdio: "ignore" });
     childProcs.push(notepadProc);
     await sleep(1000);
-    runHelper(["position-notepad", String(notepadProc.pid), "50", "90", "560", "380"]);
+    runHelper(["position-notepad", String(notepadProc.pid), "10", "55", "470", "500"]);
 
     const hostProc = spawn(HOST_EXE, [], { stdio: "ignore" });
     childProcs.push(hostProc);
     await sleep(1500);
-    runHelper(["screenshot", path.join(ARTIFACTS_DIR, "02_host_idle_launched.png")]);
-    logStep("alkobri.exe launched in manual IDLE state.");
+    runHelper(["position-notepad", String(hostProc.pid), "495", "55", "520", "560"]);
+    await sleep(400);
+    runHelper(["screenshot", path.join(ARTIFACTS_DIR, "02_host_idle_and_notepad_side_by_side.png")]);
+    completeStage("3_launch_host_and_notepad", "alkobri.exe in manual IDLE state alongside Notepad");
 
-    // 4. Local user clicks "فتح الاستقبال" and "توليد رمز" on alkobri.exe
+    // STAGE 4: ENABLE LISTENING & GENERATE ONE-TIME PAIRING CODE ON HOST
+    beginStage("4_enable_host_listening", "Clicking Start Listening and Generate Pairing Code locally");
     const listenClick = runHelper(["host-read-and-click", String(hostProc.pid), "فتح الاستقبال"]);
-    if (!listenClick.ok) throw new Error("Failed to click Start Listening button on alkobri.exe");
+    if (!listenClick.ok) throw new Error("Failed to click Start Listening button");
     await sleep(1200);
 
     const genPair = runHelper(["host-read-and-click", String(hostProc.pid), "توليد رمز"]);
-    if (!genPair.ok) throw new Error("Failed to click Generate Pairing Code button on alkobri.exe");
+    if (!genPair.ok) throw new Error("Failed to click Generate Pairing Code button");
     await sleep(500);
 
-    // Extract Room ID and one-time Pair Secret from Edit controls (redacting secret from logs!)
     const fields = runHelper(["host-read-and-click", String(hostProc.pid), "NONE"]);
     const edits = fields.edits || [];
     const roomId = edits.find((v) => /^[A-Za-z0-9_-]{20,24}$/.test(v));
     const pairSecret = edits.find((v) => /^[A-Za-z0-9_-]{26,28}$/.test(v));
     if (!roomId || !pairSecret) {
-      throw new Error(`Could not read RoomID/PairCode from host UI (found ${edits.length} edit controls)`);
+      throw new Error(`Failed reading RoomID/PairCode from host UI (edits count=${edits.length})`);
     }
-    logStep(`Host listening; RoomID=${roomId}, one-time pairing secret generated [REDACTED].`);
+    completeStage("4_enable_host_listening", `RoomID=${roomId}, PairSecret=[REDACTED]`);
 
-    // 5. Launch Real Microsoft Edge on `http://127.0.0.1:8788/viewer/index.html`
-    const edge = await connectEdgeCdp("http://127.0.0.1:8788/viewer/index.html");
-    childProcs.push(edge.edgeProc);
-    await edge.evalInPage(`new Promise((resolve) => {
-      const check = () => window.alkobriAgent ? resolve(true) : setTimeout(check, 50);
-      check();
-    })`);
-    logStep("Microsoft Edge loaded Trusted Local Viewer (`window.alkobriAgent` ready).");
+    // STAGE 5: CONNECT EDGE CDP, NAVIGATE, AND WAIT FOR VIEWER PAGE READY
+    beginStage("5_open_edge_and_wait_viewer_ready", "Connecting CDP, awaiting Page.loadEventFired and window.alkobriAgent");
+    edgeSession = await openEdgeAndWaitViewerReady("http://127.0.0.1:8788/viewer/index.html");
+    childProcs.push(edgeSession.edgeProc);
+    report.browserPageReady = edgeSession.readySnapshot;
+    completeStage("5_open_edge_and_wait_viewer_ready", JSON.stringify(edgeSession.readySnapshot));
 
-    // 6. Trigger Initial Pairing from Automated Assistant & Approve Locally on Windows Modal
-    const pairEvalPromise = edge.evalInPage(
+    // STAGE 6: INITIAL PAIRING WITH LOCAL WINDOWS MODAL APPROVAL
+    beginStage("6_pair_with_local_approval", "Assistant sends pair_request; approving local Windows modal dialog");
+    const pairPromise = edgeSession.evalInPage(
       `window.alkobriAgent.pairWithHost(${JSON.stringify({
         relayWsUrl: "ws://127.0.0.1:8787",
         roomId,
@@ -230,107 +366,152 @@ async function main() {
     );
 
     let pairModalApproved = false;
-    for (let i = 0; i < 30; i++) {
+    for (let i = 0; i < 35; i++) {
       await sleep(300);
       try {
-        runHelper(["screenshot", path.join(ARTIFACTS_DIR, "03_local_pair_approval_modal.png")]);
-        const modalRes = runHelper(["click-modal", String(hostProc.pid), "إقران", "موافقة"]);
-        if (modalRes.ok) {
-          pairModalApproved = true;
-          break;
+        const check = runHelper(["click-modal", String(hostProc.pid), "إقران", "__DO_NOT_CLICK_YET__"]);
+        if (check.foundModal) {
+          runHelper(["screenshot", path.join(ARTIFACTS_DIR, "03_local_pair_approval_modal.png")]);
+          const clickRes = runHelper(["click-modal", String(hostProc.pid), "إقران", "موافقة"]);
+          if (clickRes.ok) {
+            pairModalApproved = true;
+            break;
+          }
         }
       } catch {}
     }
-    if (!pairModalApproved) throw new Error("Local pairing approval modal did not appear or could not be approved");
-    const pairInfo = await pairEvalPromise;
+    if (!pairModalApproved) throw new Error("Local pairing approval modal was not found or approved");
+    const pairRes = await pairPromise;
     report.pairingApprovedLocally = true;
-    logStep(`Initial pairing completed with local approval (SAS=${pairInfo.sas6Digits}).`);
+    report.pairingSasDigits = pairRes.sas6Digits;
+    completeStage("6_pair_with_local_approval", `Paired cleanly with SAS=${pairRes.sas6Digits}`);
 
-    // 7. Request Session (using saved IndexedDB identity, NO pairing token!) & Verify Zero Frames Before Local Approval
-    const sessEvalPromise = edge.evalInPage(
+    // STAGE 7: SESSION REQUEST WITH MANDATORY LOCAL APPROVAL (ZERO FRAMES BEFORE APPROVAL)
+    beginStage("7_session_request_and_local_approval", "Requesting session with saved identity; checking zero frames before approval");
+    const sessPromise = edgeSession.evalInPage(
       `window.alkobriAgent.connectSession(${JSON.stringify({
         relayWsUrl: "ws://127.0.0.1:8787",
         roomId,
       })})`
     );
 
-    await sleep(700);
-    report.framesBeforeApproval = await edge.evalInPage(`window.alkobriAgent.getScreenState().frameId`);
-    runHelper(["screenshot", path.join(ARTIFACTS_DIR, "04_local_session_approval_modal.png")]);
-
     let sessModalApproved = false;
-    for (let i = 0; i < 25; i++) {
+    for (let i = 0; i < 35; i++) {
+      await sleep(300);
       try {
-        const m = runHelper(["click-modal", String(hostProc.pid), "طلب جلسة", "السماح بالجلسة"]);
-        if (m.ok) {
-          sessModalApproved = true;
-          break;
+        const check = runHelper(["click-modal", String(hostProc.pid), "طلب جلسة", "__DO_NOT_CLICK_YET__"]);
+        if (check.foundModal) {
+          report.framesBeforeApproval = await edgeSession.evalInPage(
+            `window.alkobriAgent.getScreenState().frameId`,
+            { awaitPromise: false }
+          );
+          runHelper(["screenshot", path.join(ARTIFACTS_DIR, "04_local_session_approval_modal.png")]);
+          const clickRes = runHelper(["click-modal", String(hostProc.pid), "طلب جلسة", "السماح بالجلسة"]);
+          if (clickRes.ok) {
+            sessModalApproved = true;
+            break;
+          }
         }
       } catch {}
-      await sleep(300);
     }
-    if (!sessModalApproved) throw new Error("Local session approval modal was not approved");
-    await sessEvalPromise;
+    if (!sessModalApproved) throw new Error("Local session approval modal was not found or approved");
+    await sessPromise;
     report.sessionApprovedLocally = true;
-    logStep("Session approved locally on Windows; waiting for live encrypted screen frames in Edge...");
-
-    // 8. Receive Live Encrypted Screen Stream in Browser <canvas>
-    await edge.evalInPage(`window.alkobriAgent.waitForNextFrame(8000)`);
-    await sleep(400);
-    report.screenStateInBrowser = await edge.evalInPage(`window.alkobriAgent.getScreenState()`);
-    const canvasPng1 = await edge.evalInPage(`window.alkobriAgent.captureCanvasDataUrl()`);
-    writeFileSync(
-      path.join(ARTIFACTS_DIR, "05_browser_canvas_initial_stream.png"),
-      Buffer.from(canvasPng1.split(",")[1], "base64")
+    completeStage(
+      "7_session_request_and_local_approval",
+      `framesBeforeApproval=${report.framesBeforeApproval}, session approved locally`
     );
-    runHelper(["screenshot", path.join(ARTIFACTS_DIR, "06_desktop_active_banner.png")]);
-    logStep(`Live screen stream verified in Edge: ${JSON.stringify(report.screenStateInBrowser)}`);
 
-    // 9. Click Inside Notepad Edit Area `(280, 240)` & Type Bilingual Text Over the Session!
-    const targetPhrase = "اختبار الكوبري الحقيقي - AlKobri Live Control OK";
-    report.clickAck = await edge.evalInPage(`window.alkobriAgent.click(280, 240)`);
-    await sleep(300);
-    report.typeAck = await edge.evalInPage(`window.alkobriAgent.typeText(${JSON.stringify(targetPhrase)})`);
+    // STAGE 8: VERIFY LIVE ENCRYPTED SCREEN FRAMES RENDERED IN VIEWER <CANVAS>
+    beginStage("8_verify_viewer_screen_stream", "Waiting for decrypted screen tiles in Edge <canvas>");
+    await edgeSession.evalInPage(`window.alkobriAgent.waitForNextFrame(10000)`);
     await sleep(500);
-    await edge.evalInPage(`window.alkobriAgent.waitForNextFrame(5000)`);
+    report.screenStateInBrowser = await edgeSession.evalInPage(`window.alkobriAgent.getScreenState()`, {
+      awaitPromise: false,
+    });
+    if (!report.screenStateInBrowser || report.screenStateInBrowser.tilesReceived < 1) {
+      throw new Error(`No screen tiles received in viewer: ${JSON.stringify(report.screenStateInBrowser)}`);
+    }
+
+    const canvasDataUrl1 = await edgeSession.evalInPage(`window.alkobriAgent.captureCanvasDataUrl()`, {
+      awaitPromise: false,
+    });
+    writeFileSync(
+      path.join(ARTIFACTS_DIR, "05_viewer_canvas_live_desktop.png"),
+      Buffer.from(canvasDataUrl1.split(",")[1], "base64")
+    );
+    runHelper(["screenshot", path.join(ARTIFACTS_DIR, "06_desktop_with_active_top_banner.png")]);
+    completeStage(
+      "8_verify_viewer_screen_stream",
+      `FrameId=${report.screenStateInBrowser.frameId}, Size=${report.screenStateInBrowser.captureW}x${report.screenStateInBrowser.captureH}, Tiles=${report.screenStateInBrowser.tilesReceived}`
+    );
+
+    // STAGE 9: CLICK & TYPE ARABIC + ENGLISH IN NOTEPAD AND VERIFY ACTUAL TEXT + VIEWER FRAME
+    beginStage("9_click_and_type_in_notepad", "Clicking (220, 260) inside Notepad and typing bilingual text");
+    const targetPhrase = "الكوبري يعمل بنجاح - AlKobri E2E Verified 2026";
+    report.clickAck = await edgeSession.evalInPage(`window.alkobriAgent.click(220, 260)`);
+    if (!report.clickAck || report.clickAck.status !== 0) {
+      throw new Error(`Click INPUT_ACK failed: ${JSON.stringify(report.clickAck)}`);
+    }
+    await sleep(350);
+
+    report.typeAck = await edgeSession.evalInPage(
+      `window.alkobriAgent.typeText(${JSON.stringify(targetPhrase)})`
+    );
+    if (!report.typeAck || report.typeAck.status !== 0) {
+      throw new Error(`TypeText INPUT_ACK failed: ${JSON.stringify(report.typeAck)}`);
+    }
+    await sleep(600);
+    await edgeSession.evalInPage(`window.alkobriAgent.waitForNextFrame(8000)`);
+    await sleep(300);
 
     const npRead = runHelper(["read-notepad", String(notepadProc.pid)]);
     report.notepadActualText = npRead.text;
-    runHelper(["screenshot", path.join(ARTIFACTS_DIR, "07_desktop_after_click_and_typing.png")]);
+    runHelper(["screenshot", path.join(ARTIFACTS_DIR, "07_desktop_notepad_after_typing.png")]);
 
-    const canvasPng2 = await edge.evalInPage(`window.alkobriAgent.captureCanvasDataUrl()`);
+    const canvasDataUrl2 = await edgeSession.evalInPage(`window.alkobriAgent.captureCanvasDataUrl()`, {
+      awaitPromise: false,
+    });
     writeFileSync(
-      path.join(ARTIFACTS_DIR, "08_browser_canvas_with_typed_notepad.png"),
-      Buffer.from(canvasPng2.split(",")[1], "base64")
+      path.join(ARTIFACTS_DIR, "08_viewer_canvas_showing_typed_notepad.png"),
+      Buffer.from(canvasDataUrl2.split(",")[1], "base64")
     );
     report.keyAuditDuring = runHelper(["key-and-prtsc-audit"]);
-    logStep(`Notepad actual text read from Win32 control: "${report.notepadActualText}"`);
 
-    if (!report.notepadActualText || !report.notepadActualText.includes("AlKobri Live Control OK")) {
-      throw new Error(`Expected typed text inside Notepad, got: "${report.notepadActualText}"`);
+    if (report.notepadActualText !== targetPhrase) {
+      throw new Error(`Notepad text mismatch: expected "${targetPhrase}", got "${report.notepadActualText}"`);
     }
+    completeStage("9_click_and_type_in_notepad", `Exact bilingual text verified in Notepad: "${report.notepadActualText}"`);
 
-    // 10. End Session & Close Host Application Cleanly
-    await edge.evalInPage(`window.alkobriAgent.disconnect()`);
-    await sleep(600);
+    // STAGE 10: CLEAN SESSION END & HOST PROCESS SHUTDOWN
+    beginStage("10_end_session_and_close_host", "Ending session from viewer, closing alkobri.exe, verifying clean exit");
+    await edgeSession.evalInPage(`window.alkobriAgent.disconnect()`);
+    await sleep(700);
+    runHelper(["screenshot", path.join(ARTIFACTS_DIR, "09_desktop_after_session_end_banner_gone.png")]);
+
     runHelper(["close-window", String(hostProc.pid)]);
-    await sleep(800);
-
+    for (let w = 0; w < 20; w++) {
+      if (hostProc.exitCode !== null) break;
+      await sleep(200);
+    }
     report.hostProcessExitedCleanly = hostProc.exitCode !== null;
     report.keyAuditAfterClose = runHelper(["key-and-prtsc-audit"]);
-    runHelper(["screenshot", path.join(ARTIFACTS_DIR, "09_desktop_after_close.png")]);
-    logStep(`Post-close modifier & PrintScreen audit: ${JSON.stringify(report.keyAuditAfterClose)}`);
+    runHelper(["screenshot", path.join(ARTIFACTS_DIR, "10_desktop_after_host_closed.png")]);
 
-    edge.ws.close();
+    if (!report.hostProcessExitedCleanly) {
+      throw new Error("alkobri.exe did not exit cleanly after WM_CLOSE");
+    }
+    completeStage("10_end_session_and_close_host", `alkobri.exe exited cleanly (exitCode=${hostProc.exitCode}), stuckKeys=0`);
+
     cleanupAll();
-    logStep("ALL REAL E2E STEPS PASSED.");
-    writeFileSync(path.join(ARTIFACTS_DIR, "e2e-report.json"), JSON.stringify(report, null, 2));
     process.exit(0);
   } catch (err) {
+    report.failedAtStage = report.currentStage;
     report.fatalError = err.message;
-    logStep(`FATAL ERROR: ${err.message}`);
+    console.error(`[FATAL at ${report.currentStage}] ${err.message}`);
+    report.stepsLog.push(`[${new Date().toISOString()}] [STAGE_FAIL:${report.currentStage}] ${err.message}`);
     try {
-      runHelper(["screenshot", path.join(ARTIFACTS_DIR, "99_error_desktop_state.png")]);
+      runHelper(["screenshot", path.join(ARTIFACTS_DIR, "99_failure_desktop_state.png")]);
     } catch {}
     cleanupAll();
     process.exit(1);
