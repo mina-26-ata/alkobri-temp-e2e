@@ -63,6 +63,24 @@ namespace AlKobri.Host
         public WinInputUnion U;
     }
 
+    /// <summary>Pending-release ledger: a shared memory view (companion process) or a plain in-process buffer.</summary>
+    public sealed class SlotStore : IDisposable
+    {
+        private readonly MemoryMappedViewAccessor _view;
+        private readonly byte[] _buf;
+        public SlotStore(MemoryMappedViewAccessor view, byte[] buf) { _view = view; _buf = buf; }
+        public int ReadInt32(int o) { return _view != null ? _view.ReadInt32(o) : BitConverter.ToInt32(_buf, o); }
+        public long ReadInt64(int o) { return _view != null ? _view.ReadInt64(o) : BitConverter.ToInt64(_buf, o); }
+        public uint ReadUInt32(int o) { return _view != null ? _view.ReadUInt32(o) : BitConverter.ToUInt32(_buf, o); }
+        public ushort ReadUInt16(int o) { return _view != null ? _view.ReadUInt16(o) : BitConverter.ToUInt16(_buf, o); }
+        private void Put(int o, byte[] b) { Buffer.BlockCopy(b, 0, _buf, o, b.Length); }
+        public void Write(int o, int v) { if (_view != null) _view.Write(o, v); else Put(o, BitConverter.GetBytes(v)); }
+        public void Write(int o, uint v) { if (_view != null) _view.Write(o, v); else Put(o, BitConverter.GetBytes(v)); }
+        public void Write(int o, long v) { if (_view != null) _view.Write(o, v); else Put(o, BitConverter.GetBytes(v)); }
+        public void Write(int o, ushort v) { if (_view != null) _view.Write(o, v); else Put(o, BitConverter.GetBytes(v)); }
+        public void Dispose() { if (_view != null) _view.Dispose(); }
+    }
+
     /// <summary>
     /// DPI-aware Windows input dispatcher for user-approved remote assistance sessions.
     /// Converts capture pixels to [0..65535] VIRTUALDESK space, inspects SendInput return counts,
@@ -120,16 +138,22 @@ namespace AlKobri.Host
         private readonly Func<WinInputStruct[], uint> _sendFn;
         private readonly Func<bool> _desktopCheckFn;
         private MemoryMappedFile _mmf;
-        private MemoryMappedViewAccessor _accessor;
+        private SlotStore _accessor;
         private readonly string _mapName;
 
         public NativeInputExecutor(string sharedMapName, Func<WinInputStruct[], uint> customSender, Func<bool> customDesktopCheck)
         {
             _mapName = sharedMapName;
+            // Always keep the pending-release ledger. Without a shared map name it is an anonymous
+            // in-process mapping, so stuck-key release (partial SendInput, stop, lease expiry) still works.
             if (!string.IsNullOrEmpty(sharedMapName))
             {
                 _mmf = MemoryMappedFile.CreateOrOpen(sharedMapName, MaxSlots * SlotSizeBytes);
-                _accessor = _mmf.CreateViewAccessor(0, MaxSlots * SlotSizeBytes);
+                _accessor = new SlotStore(_mmf.CreateViewAccessor(0, MaxSlots * SlotSizeBytes), null);
+            }
+            else
+            {
+                _accessor = new SlotStore(null, new byte[MaxSlots * SlotSizeBytes]);
             }
             _sendFn = customSender ?? SendViaWin32;
             _desktopCheckFn = customDesktopCheck ?? IsInputDesktopAvailable;
@@ -181,7 +205,38 @@ namespace AlKobri.Host
             normDy = (int)dy;
         }
 
+        private readonly object _gate = new object();
+        private volatile bool _inputStopped = true; // no input until a locally approved session starts it
+
+        /// <summary>Allows input (called only after the local consent dialog approved a session).</summary>
+        public void ResumeInput() { lock (_gate) { _inputStopped = false; } }
+
+        /// <summary>Blocks all further input and releases anything still held. Serialised with ExecuteCommand.</summary>
+        public void StopInput()
+        {
+            lock (_gate)
+            {
+                _inputStopped = true;
+                FlushPendingReleases();
+            }
+        }
+
+        public bool InputStopped { get { return _inputStopped; } }
+
         public InputExecutionResult ExecuteCommand(
+            Dictionary<string, object> cmd,
+            Rectangle captureBounds,
+            Rectangle virtualBounds)
+        {
+            lock (_gate)
+            {
+                if (_inputStopped)
+                    return new InputExecutionResult { AckStatus = AckDesktopUnavailable, InsertedCount = 0, ExpectedCount = 0, GeneratedBatch = new WinInputStruct[0] };
+                return ExecuteCommandCore(cmd, captureBounds, virtualBounds);
+            }
+        }
+
+        private InputExecutionResult ExecuteCommandCore(
             Dictionary<string, object> cmd,
             Rectangle captureBounds,
             Rectangle virtualBounds)
@@ -366,17 +421,23 @@ namespace AlKobri.Host
 
         public void FlushPendingReleases()
         {
-            if (_accessor == null) return;
-            FlushSharedMemory(_accessor, _sendFn, false);
+            lock (_gate)
+            {
+                if (_accessor == null) return;
+                FlushSharedMemory(_accessor, _sendFn, false);
+            }
         }
 
         public void SweepExpiredLeases()
         {
-            if (_accessor == null) return;
-            FlushSharedMemory(_accessor, _sendFn, true);
+            lock (_gate)
+            {
+                if (_accessor == null) return;
+                FlushSharedMemory(_accessor, _sendFn, true);
+            }
         }
 
-        private static void FlushSharedMemory(MemoryMappedViewAccessor acc, Func<WinInputStruct[], uint> sender, bool expiredOnly)
+        private static void FlushSharedMemory(SlotStore acc, Func<WinInputStruct[], uint> sender, bool expiredOnly)
         {
             long nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
             for (int s = 0; s < MaxSlots; s++)
