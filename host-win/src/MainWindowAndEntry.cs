@@ -298,6 +298,7 @@ namespace AlKobri.Host
             {
                 StopActiveSession("SUPERSEDED");
                 _activeSession = ctx;
+                _inputExecutor.ResumeInput();
                 _forceNextKeyframe = true;
                 _lastViewerActivityMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
 
@@ -319,7 +320,7 @@ namespace AlKobri.Host
             if (sess == null) return;
 
             long now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-            if (now - _lastViewerActivityMs > 5000L)
+            if (now - _lastViewerActivityMs > 15000L)
             {
                 AppendLog("انقطعت نبضات الجلسة؛ تم قطع التحكم تلقائيًا وتحرير المفاتيح.");
                 StopActiveSession("HEARTBEAT_TIMEOUT");
@@ -415,7 +416,7 @@ namespace AlKobri.Host
         private void StopActiveSession(string reasonCode)
         {
             _frameTimer.Stop();
-            _inputExecutor.FlushPendingReleases();
+            _inputExecutor.StopInput();
 
             if (_floatingBanner != null)
             {
@@ -582,6 +583,7 @@ namespace AlKobri.Host
                 return (uint)batch.Length;
             }, delegate { return true; }))
             {
+                exec.ResumeInput();
                 Dictionary<string, object> clickCmd = new Dictionary<string, object>();
                 clickCmd["cmd_id"] = 1;
                 clickCmd["op"] = "mouse_click";
