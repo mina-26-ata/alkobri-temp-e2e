@@ -26,18 +26,30 @@ jobs:
             .\ci\WinUiTestHelper.cs
           if ($LASTEXITCODE -ne 0) { throw "Helper build failed" }
 
-      - name: Run Protocol and Worker Unit Tests
+          & $csc /nologo /target:exe /platform:x64 /optimize+ `
+            /out:.\dist\InputRegressionTests.exe `
+            /r:System.dll /r:System.Core.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll `
+            .\host-win\tests\InputRegressionTests.cs .\host-win\src\NativeInputExecutor.cs
+          if ($LASTEXITCODE -ne 0) { throw "Input regression test build failed" }
+          .\dist\InputRegressionTests.exe
+          if ($LASTEXITCODE -ne 0) { throw "Input regression tests failed" }
+
+      - name: Run Protocol and Worker Unit Tests + Headless Controller Self-Test
         shell: pwsh
         run: |
+          npm install --no-audit --no-fund
           node --test .\tests\protocol-and-crypto.test.mjs .\tests\worker-viewer-and-vectors.test.mjs
+          if ($LASTEXITCODE -ne 0) { throw "unit tests failed" }
+          node .\controller\selftest.mjs
+          if ($LASTEXITCODE -ne 0) { throw "controller self-test failed" }
 
-      - name: Run Interactive Desktop Spike and E2E Check
+      - name: Run Interactive Desktop E2E via Headless Controller
         shell: pwsh
         run: |
           $artDir = Join-Path (Get-Location).Path "ci-artifacts"
           New-Item -ItemType Directory -Force -Path $artDir | Out-Null
           $env:ALKOBRI_ARTIFACTS_DIR = $artDir
-          node .\ci\run-interactive-e2e.mjs
+          node .\ci\run-controller-e2e.mjs
 
       - name: Upload Test Evidence Artifacts
         if: always()
