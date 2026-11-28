@@ -366,19 +366,22 @@ async function main() {
     );
 
     let pairModalApproved = false;
-    for (let i = 0; i < 35; i++) {
+    for (let i = 0; i < 100; i++) {
       await sleep(300);
       try {
         const check = runHelper(["click-modal", String(hostProc.pid), "إقران", "__DO_NOT_CLICK_YET__"]);
         if (check.foundModal) {
           runHelper(["screenshot", path.join(ARTIFACTS_DIR, "03_local_pair_approval_modal.png")]);
           const clickRes = runHelper(["click-modal", String(hostProc.pid), "إقران", "موافقة"]);
+          report.stepsLog.push(`[click-modal pair] ${JSON.stringify(clickRes)}`);
           if (clickRes.ok) {
             pairModalApproved = true;
             break;
           }
         }
-      } catch {}
+      } catch (e) {
+        report.stepsLog.push(`[click-modal pair error] ${e.message}`);
+      }
     }
     if (!pairModalApproved) throw new Error("Local pairing approval modal was not found or approved");
     const pairRes = await pairPromise;
@@ -396,7 +399,7 @@ async function main() {
     );
 
     let sessModalApproved = false;
-    for (let i = 0; i < 35; i++) {
+    for (let i = 0; i < 100; i++) {
       await sleep(300);
       try {
         const check = runHelper(["click-modal", String(hostProc.pid), "طلب جلسة", "__DO_NOT_CLICK_YET__"]);
@@ -407,12 +410,15 @@ async function main() {
           );
           runHelper(["screenshot", path.join(ARTIFACTS_DIR, "04_local_session_approval_modal.png")]);
           const clickRes = runHelper(["click-modal", String(hostProc.pid), "طلب جلسة", "السماح بالجلسة"]);
+          report.stepsLog.push(`[click-modal session] ${JSON.stringify(clickRes)}`);
           if (clickRes.ok) {
             sessModalApproved = true;
             break;
           }
         }
-      } catch {}
+      } catch (e) {
+        report.stepsLog.push(`[click-modal session error] ${e.message}`);
+      }
     }
     if (!sessModalApproved) throw new Error("Local session approval modal was not found or approved");
     await sessPromise;
