@@ -38,6 +38,9 @@ namespace AlKobri.CiHarness
         private static extern bool IsWindowVisible(IntPtr hWnd);
 
         [DllImport("user32.dll")]
+        private static extern bool IsWindow(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
         private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
 
         [DllImport("user32.dll", CharSet = CharSet.Unicode)]
@@ -279,24 +282,40 @@ namespace AlKobri.CiHarness
                 string t = ReadControlText(children[i]);
                 if (t.Length > dialogBody.Length) dialogBody = t;
             }
+            // Only real Button controls are candidates: the body label also contains the word "موافقة".
+            List<string> seen = new List<string>();
             for (int i = 0; i < children.Count; i++)
             {
+                string cls = GetWndClass(children[i]);
                 string t = ReadControlText(children[i]);
-                if (t.Contains(btnSubstr))
+                bool isButton = cls.IndexOf("BUTTON", StringComparison.OrdinalIgnoreCase) >= 0;
+                seen.Add(cls + "|" + t);
+                if (isButton && t.Contains(btnSubstr))
                 {
-                    // Click asynchronously via Post/SendMessage so modal ShowDialog returns cleanly
                     SendMessage(children[i], BM_CLICK, IntPtr.Zero, IntPtr.Zero);
+                    bool closed = false;
+                    for (int p = 0; p < 20; p++)
+                    {
+                        Thread.Sleep(100);
+                        if (!IsWindow(modal) || !IsWindowVisible(modal)) { closed = true; break; }
+                    }
                     Dictionary<string, object> ok = new Dictionary<string, object>();
-                    ok["ok"] = true;
+                    ok["ok"] = closed;
                     ok["foundModal"] = true;
+                    ok["clickedButtonText"] = t;
+                    ok["modalClosed"] = closed;
                     ok["dialogBody"] = dialogBody;
                     Console.WriteLine(json.Serialize(ok));
-                    return 0;
+                    return closed ? 0 : 1;
                 }
             }
 
-            Console.WriteLine("{\"ok\":false,\"foundModal\":true,\"error\":\"button not found\"}");
-            return 1;
+            {
+                Dictionary<string, object> nf = new Dictionary<string, object>();
+                nf["ok"] = false; nf["foundModal"] = true; nf["error"] = "button not found"; nf["controls"] = seen;
+                Console.WriteLine(json.Serialize(nf));
+                return 1;
+            }
         }
 
         private static int PositionProcessMainWindow(int pid, int x, int y, int w, int h, JavaScriptSerializer json)
