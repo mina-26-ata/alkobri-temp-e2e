@@ -116,6 +116,10 @@ namespace AlKobri.Host
         public const byte AckDesktopUnavailable = 4;
         public const byte AckPartialRolledBack = 5;
         public const byte AckPartialReleasePending = 6;
+        public const byte AckHoldStateError = 7;
+        public const byte AckHoldExpired = 8;
+        public static long HoldLeaseMs = 5000; // static (not const) so tests can shorten it
+        public static long HoldMaxMs = 30000;
 
         private const int MaxSlots = 16;
         private const int SlotSizeBytes = 24;
@@ -236,12 +240,128 @@ namespace AlKobri.Host
             }
         }
 
+        // ---- bounded held mouse button (UNCOMPILED, UNTESTED on Windows) --------------------
+        private bool _holdActive;
+        private string _holdButton = "left";
+        private long _holdBeginMs;
+        private long _holdRenewMs;
+        private int _holdSlot = -1;
+
+        private static long NowMs() { return DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(); }
+
+        private static InputExecutionResult HoldResult(byte status, ushort inserted, ushort expected)
+        {
+            return new InputExecutionResult { AckStatus = status, InsertedCount = inserted, ExpectedCount = expected, GeneratedBatch = new WinInputStruct[0] };
+        }
+
+        private WinInputStruct HoldReleaseEvent()
+        {
+            // Button-up at the current cursor position (no absolute move), same as the ledger release.
+            return MakeMouseEvent(0, 0, 0, _holdButton == "right" ? MouseRightUp : MouseLeftUp);
+        }
+
+        /// <summary>Releases a held button. Returns true when nothing is left down. Caller holds _gate.</summary>
+        private bool ReleaseHoldLocked()
+        {
+            if (!_holdActive) return true;
+            uint ins = _sendFn(new WinInputStruct[] { HoldReleaseEvent() });
+            if (ins != 1) return false; // keep state and ledger slot so the next sweep/flush retries
+            ClearSlots(_holdSlot >= 0 ? new List<int> { _holdSlot } : new List<int>());
+            _holdSlot = -1;
+            _holdActive = false;
+            return true;
+        }
+
+        /// <summary>Lease (5 s since last renew) and total cap (30 s). Returns true if it released. Caller holds _gate.</summary>
+        private bool TickHoldLocked()
+        {
+            if (!_holdActive) return false;
+            long now = NowMs();
+            if (now - _holdRenewMs >= HoldLeaseMs || now - _holdBeginMs >= HoldMaxMs)
+            {
+                ReleaseHoldLocked();
+                return true;
+            }
+            return false;
+        }
+
+        private void TouchHoldSlot(long expiresAtMs)
+        {
+            if (_accessor != null && _holdSlot >= 0) _accessor.Write(_holdSlot * SlotSizeBytes + 16, expiresAtMs);
+        }
+
+        private InputExecutionResult ExecuteHoldLocked(string op, Dictionary<string, object> cmd, Rectangle captureBounds, Rectangle virtualBounds, bool expired)
+        {
+            long now = NowMs();
+            if (op == "mouse_hold_begin")
+            {
+                if (_holdActive) return HoldResult(AckHoldStateError, 0, 0);
+                string button = GetStr(cmd, "button");
+                if (button != "left" && button != "right") return OutOfBoundsResult();
+                int x = GetInt(cmd, "x", -1), y = GetInt(cmd, "y", -1);
+                if (!InBounds(x, y, captureBounds)) return OutOfBoundsResult();
+                int dx, dy;
+                MapPixelToVirtualDeskNormalized(x, y, captureBounds, virtualBounds, out dx, out dy);
+                _holdButton = button;
+                WinInputStruct[] batch = new WinInputStruct[]
+                {
+                    MakeMouseEvent(dx, dy, 0, MouseAbsVirtualMove),
+                    MakeMouseEvent(dx, dy, 0, button == "right" ? MouseRightDown : MouseLeftDown)
+                };
+                // Pre-register the release in the ledger BEFORE the press so a crash cannot leave it stuck.
+                _holdSlot = WriteSlot(HoldReleaseEvent(), now + HoldLeaseMs);
+                uint ins = _sendFn(batch);
+                if (ins == (uint)batch.Length)
+                {
+                    _holdActive = true; _holdBeginMs = now; _holdRenewMs = now;
+                    return HoldResult(AckOk, (ushort)ins, (ushort)batch.Length);
+                }
+                // The press is the second event: ins < 2 means the button never went down.
+                ClearSlots(_holdSlot >= 0 ? new List<int> { _holdSlot } : new List<int>());
+                _holdSlot = -1;
+                return HoldResult(ins == 0 ? (_desktopCheckFn() ? AckBlockedByUipi : AckDesktopUnavailable) : AckPartialRolledBack, (ushort)ins, (ushort)batch.Length);
+            }
+            if (!_holdActive) return HoldResult(expired ? AckHoldExpired : AckHoldStateError, 0, 0);
+            if (op == "mouse_hold_renew")
+            {
+                _holdRenewMs = now; TouchHoldSlot(now + HoldLeaseMs);
+                return HoldResult(AckOk, 0, 0);
+            }
+            if (op == "mouse_hold_move")
+            {
+                int x = GetInt(cmd, "x", -1), y = GetInt(cmd, "y", -1);
+                if (!InBounds(x, y, captureBounds)) return OutOfBoundsResult();
+                int dx, dy;
+                MapPixelToVirtualDeskNormalized(x, y, captureBounds, virtualBounds, out dx, out dy);
+                uint ins = _sendFn(new WinInputStruct[] { MakeMouseEvent(dx, dy, 0, MouseAbsVirtualMove) });
+                if (ins != 1) return HoldResult(AckDesktopUnavailable, (ushort)ins, 1);
+                _holdRenewMs = now; TouchHoldSlot(now + HoldLeaseMs);
+                return HoldResult(AckOk, 1, 1);
+            }
+            // mouse_hold_end: optional final move, then release
+            if (cmd.ContainsKey("x"))
+            {
+                int x = GetInt(cmd, "x", -1), y = GetInt(cmd, "y", -1);
+                if (!InBounds(x, y, captureBounds)) return OutOfBoundsResult();
+                int dx, dy;
+                MapPixelToVirtualDeskNormalized(x, y, captureBounds, virtualBounds, out dx, out dy);
+                _sendFn(new WinInputStruct[] { MakeMouseEvent(dx, dy, 0, MouseAbsVirtualMove) });
+            }
+            return HoldResult(ReleaseHoldLocked() ? AckOk : AckPartialReleasePending, 0, 0);
+        }
+
         private InputExecutionResult ExecuteCommandCore(
             Dictionary<string, object> cmd,
             Rectangle captureBounds,
             Rectangle virtualBounds)
         {
             string op = GetStr(cmd, "op");
+            bool holdExpired = TickHoldLocked();
+            if (op != null && op.StartsWith("mouse_hold_"))
+                return ExecuteHoldLocked(op, cmd, captureBounds, virtualBounds, holdExpired);
+            // No other input while a button is held (no chords, clicks, text, wheel, drag).
+            if (_holdActive && op != "request_keyframe")
+                return HoldResult(AckHoldStateError, 0, 0);
             List<WinInputStruct> events = new List<WinInputStruct>();
             long leaseMs = 300;
 
@@ -423,8 +543,10 @@ namespace AlKobri.Host
         {
             lock (_gate)
             {
+                ReleaseHoldLocked();
                 if (_accessor == null) return;
                 FlushSharedMemory(_accessor, _sendFn, false);
+                if (_holdActive && _holdSlot >= 0 && _accessor != null && _accessor.ReadInt32(_holdSlot * SlotSizeBytes) == 0) { _holdActive = false; _holdSlot = -1; } // ledger/guard already released it
             }
         }
 
@@ -432,8 +554,10 @@ namespace AlKobri.Host
         {
             lock (_gate)
             {
+                TickHoldLocked();
                 if (_accessor == null) return;
                 FlushSharedMemory(_accessor, _sendFn, true);
+                if (_holdActive && _holdSlot >= 0 && _accessor != null && _accessor.ReadInt32(_holdSlot * SlotSizeBytes) == 0) { _holdActive = false; _holdSlot = -1; } // ledger/guard already released it
             }
         }
 
