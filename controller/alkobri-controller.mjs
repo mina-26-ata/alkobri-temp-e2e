@@ -3,7 +3,7 @@
 // session alive with a 1s heartbeat, composes screen tiles into a PNG, and exposes a small
 // JSON API on 127.0.0.1 only. It cannot bypass the host's local consent dialog.
 //
-//   node controller/alkobri-controller.mjs [--port 8790] [--state ~/.alkobri-controller.json]
+//   node controller/alkobri-controller.mjs [--port 8790] [--state ~/.alkobri-controller.json] [--identity-seed-file PATH] [--relay-token-file PATH]
 //
 // API (all POST JSON unless noted, GET /state, GET /screenshot.png):
 //   /connect {relay, roomId}           open relay socket
@@ -14,6 +14,7 @@
 import { webcrypto, randomBytes, timingSafeEqual } from "node:crypto";
 import { createServer } from "node:http";
 import { readFileSync, writeFileSync, existsSync, chmodSync } from "node:fs";
+import { createECDH, hkdfSync } from "node:crypto";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -26,9 +27,31 @@ const subtle = webcrypto.subtle;
 const b64 = (u8) => Buffer.from(u8).toString("base64");
 const unb64 = (s) => new Uint8Array(Buffer.from(s, "base64"));
 
+// Deterministic P-256 identity from a high-entropy seed (e.g. a vault secret), so a fresh machine
+// recovers the SAME controller identity without ever copying a private key file around.
+const P256_N = BigInt("0xffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551");
+export async function identityFromSeed(seedBytes) {
+  if (!seedBytes || seedBytes.length < 16) throw new Error("seed too short (need >=16 bytes of entropy)");
+  for (let ctr = 0; ctr < 8; ctr++) {
+    const d = Buffer.from(hkdfSync("sha256", seedBytes, Buffer.from("alkobri-controller-identity-v1"), Buffer.from(String(ctr)), 32));
+    const dn = BigInt("0x" + d.toString("hex"));
+    if (dn === 0n || dn >= P256_N) continue;
+    const ecdh = createECDH("prime256v1"); ecdh.setPrivateKey(d);
+    const pt = ecdh.getPublicKey(null, "uncompressed");
+    const jb = (u) => Buffer.from(u).toString("base64url");
+    const x = jb(pt.subarray(1, 33)), y = jb(pt.subarray(33, 65));
+    const priv = await subtle.importKey("jwk", { kty: "EC", crv: "P-256", x, y, d: jb(d), ext: true }, { name: "ECDSA", namedCurve: "P-256" }, true, ["sign"]);
+    const pub = await subtle.importKey("jwk", { kty: "EC", crv: "P-256", x, y, ext: true }, { name: "ECDSA", namedCurve: "P-256" }, true, ["verify"]);
+    return { privateKey: priv, publicKey: pub };
+  }
+  throw new Error("seed derivation failed");
+}
+
 export class HeadlessController {
-  constructor({ statePath }) {
+  constructor({ statePath, seedPath = null, relayTokenPath = null }) {
+    this.relayTokenPath = relayTokenPath;
     this.statePath = statePath;
+    this.seedPath = seedPath;
     this.agent = null;
     this.ws = null;
     this.roomId = null;
@@ -46,7 +69,14 @@ export class HeadlessController {
   async _loadOrCreateAgent() {
     let saved = existsSync(this.statePath) ? JSON.parse(readFileSync(this.statePath, "utf8")) : null;
     let kp;
-    if (saved) {
+    if (this.seedPath) {
+      // Seed mode: private key is never written to disk; state file holds only pinned (public) host data.
+      kp = await identityFromSeed(new Uint8Array(readFileSync(this.seedPath)));
+      saved = saved || { hosts: {} };
+      saved.hosts = saved.hosts || {};
+      delete saved.pkcs8;
+      this._save(saved);
+    } else if (saved) {
       const priv = await subtle.importKey("pkcs8", unb64(saved.pkcs8), { name: "ECDSA", namedCurve: "P-256" }, true, ["sign"]);
       const pub = await subtle.importKey("spki", unb64(saved.spki), { name: "ECDSA", namedCurve: "P-256" }, true, ["verify"]);
       kp = { privateKey: priv, publicKey: pub };
@@ -78,7 +108,13 @@ export class HeadlessController {
     this.roomId = roomId;
     const base = relay.replace(/\/+$/, "");
     const url = `${base}/ws/room/${encodeURIComponent(roomId)}?role=viewer&v=1`;
-    const ws = new WebSocket(url);
+    // Relay credential travels as a WebSocket subprotocol (never in the URL); read from a file so it is never on argv.
+    let protocols;
+    if (this.relayTokenPath) {
+      const tok = readFileSync(this.relayTokenPath, "utf8").trim();
+      if (tok) protocols = ["alkobri.v1", "tok." + tok];
+    }
+    const ws = protocols ? new WebSocket(url, protocols) : new WebSocket(url);
     ws.binaryType = "arraybuffer";
     await new Promise((res, rej) => {
       ws.addEventListener("open", res, { once: true });
@@ -245,7 +281,7 @@ export function startApi(ctl, port = 8790, { token = randomBytes(32).toString("h
 
 if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
   const arg = (n, d) => { const i = process.argv.indexOf(n); return i > 0 ? process.argv[i + 1] : d; };
-  const ctl = new HeadlessController({ statePath: arg("--state", path.join(os.homedir(), ".alkobri-controller.json")) });
+  const ctl = new HeadlessController({ statePath: arg("--state", path.join(os.homedir(), ".alkobri-controller.json")), seedPath: arg("--identity-seed-file", null), relayTokenPath: arg("--relay-token-file", null) });
   const srv = await startApi(ctl, Number(arg("--port", 8790)));
   const tokenFile = arg("--token-file", path.join(os.homedir(), ".alkobri-controller.token"));
   writeFileSync(tokenFile, srv.apiToken, { mode: 0o600 });
