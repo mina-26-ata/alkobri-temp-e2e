@@ -11,6 +11,19 @@ import {
 
 const ROOM_ID_REGEX = /^[A-Za-z0-9_-]{16,44}$/;
 
+function relayTokenOk(header, secret) {
+  if (!header || !secret) return false;
+  const offered = header.split(",").map((x) => x.trim());
+  if (!offered.includes("alkobri.v1")) return false;
+  const tok = offered.find((x) => x.startsWith("tok."));
+  if (!tok) return false;
+  const given = tok.slice(4);
+  // constant-time compare (length folded into the diff)
+  let diff = given.length ^ secret.length;
+  for (let i = 0; i < secret.length; i++) diff |= (given.charCodeAt(i) || 0) ^ secret.charCodeAt(i);
+  return diff === 0;
+}
+
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
@@ -24,7 +37,16 @@ export default {
       });
     }
 
-    const match = url.pathname.match(/^\/ws\/room\/([A-Za-z0-9_-]+)$/);
+    // Optional relay credential. When env.RELAY_TOKEN (a Cloudflare secret) is set, a WebSocket upgrade must offer the
+    // subprotocols "alkobri.v1" and "tok.<token>" in Sec-WebSocket-Protocol. The token never appears in the URL; the server
+    // selects only "alkobri.v1" so the token is never echoed back. Anything else gets 404 BEFORE a Durable Object is created.
+    // (Plain Worker requests still count toward the daily Worker quota: add a Cloudflare rate-limit rule.)
+    const path = url.pathname;
+    if (env.RELAY_TOKEN && !relayTokenOk(request.headers.get("Sec-WebSocket-Protocol"), env.RELAY_TOKEN)) {
+      return new Response("Not Found", { status: 404 });
+    }
+
+    const match = path.match(/^\/ws\/room\/([A-Za-z0-9_-]+)$/);
     if (!match) {
       return Response.json(
         { error: "Not Found — Al-Kobri UI must be run locally on the Assistant side." },
@@ -39,6 +61,11 @@ export default {
 
     if (request.headers.get("Upgrade")?.toLowerCase() !== "websocket") {
       return Response.json({ error: "Expected Upgrade: websocket" }, { status: 426 });
+    }
+
+    const role = url.searchParams.get("role");
+    if (role !== "host" && role !== "viewer") {
+      return Response.json({ error: "role must be host or viewer" }, { status: 400 });
     }
 
     const id = env.ROOMS.idFromName(roomId);
@@ -72,7 +99,9 @@ export class RoomDurableObject extends DurableObject {
     const socketId = crypto.randomUUID();
 
     attachHibernatablePeer(this.ctx, server, { role, clientIp, socketId });
-    return new Response(null, { status: 101, webSocket: client });
+    const offered = (request.headers.get("Sec-WebSocket-Protocol") || "").split(",").map((x) => x.trim());
+    const headers = offered.includes("alkobri.v1") ? { "Sec-WebSocket-Protocol": "alkobri.v1" } : {};
+    return new Response(null, { status: 101, webSocket: client, headers });
   }
 
   async webSocketMessage(ws, message) {
