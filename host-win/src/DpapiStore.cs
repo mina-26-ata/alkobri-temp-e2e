@@ -19,6 +19,8 @@ namespace AlKobri.Host
     {
         public string RoomId { get; set; }
         public string RelayBaseUrl { get; set; }
+        // Relay credential. The whole state blob is DPAPI-protected (CurrentUser); never logged or shown.
+        public string RelayToken { get; set; }
         public string IdentityCngPrivateBlobB64 { get; set; }
         public List<PairedAssistantEntry> PairedAssistants { get; set; }
 
