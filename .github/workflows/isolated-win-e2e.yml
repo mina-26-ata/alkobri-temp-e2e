@@ -3,13 +3,21 @@ name: Isolated Windows Verification
 on:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   verify:
     runs-on: windows-2022
-    timeout-minutes: 25
+    timeout-minutes: 30
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Set up Node 22
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22.12.0"
 
       - name: Build Al-Kobri Host and CI Helper
         shell: pwsh
@@ -34,16 +42,43 @@ jobs:
           .\dist\InputRegressionTests.exe
           if ($LASTEXITCODE -ne 0) { throw "Input regression tests failed" }
 
-      - name: Run Protocol and Worker Unit Tests + Headless Controller Self-Test
+      - name: Record build identity of the exe
         shell: pwsh
         run: |
-          npm install --no-audit --no-fund
+          $ErrorActionPreference = "Stop"
+          New-Item -ItemType Directory -Force -Path .\exe-out | Out-Null
+          Copy-Item .\dist\alkobri.exe .\exe-out\alkobri.exe
+          $h = (Get-FileHash .\exe-out\alkobri.exe -Algorithm SHA256).Hash.ToLower()
+          $v = (Get-Content .\package.json -Raw | ConvertFrom-Json).version
+          @(
+            "alkobri.exe SHA-256: $h",
+            "source version: $v",
+            "git commit: $env:GITHUB_SHA",
+            "workflow run: $env:GITHUB_RUN_ID attempt $env:GITHUB_RUN_ATTEMPT",
+            "runner image: windows-2022",
+            "Built before the E2E step. Whether it PASSED is in the alkobri-e2e-evidence artifact (e2e-report.json) of the same run."
+          ) | Set-Content -Path .\exe-out\BUILD-INFO.txt -Encoding utf8
+          "$h  alkobri.exe" | Set-Content -Path .\exe-out\SHA256SUMS.txt -Encoding ascii
+
+      - name: Upload the exact exe built on the runner
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: alkobri-exe-${{ github.sha }}
+          path: exe-out/*
+          retention-days: 14
+          if-no-files-found: error
+
+      - name: Install pinned dependencies and run Node tests
+        shell: pwsh
+        run: |
+          npm ci --no-audit --no-fund
+          if ($LASTEXITCODE -ne 0) { throw "npm ci failed" }
           node --test .\tests\protocol-and-crypto.test.mjs .\tests\worker-viewer-and-vectors.test.mjs
           if ($LASTEXITCODE -ne 0) { throw "unit tests failed" }
           node .\controller\selftest.mjs
           if ($LASTEXITCODE -ne 0) { throw "controller self-test failed" }
 
-      - name: Run Interactive Desktop E2E via Headless Controller
+      - name: Interactive desktop E2E against the token-protected worker (workerd)
         shell: pwsh
         run: |
           $artDir = Join-Path (Get-Location).Path "ci-artifacts"
@@ -51,11 +86,10 @@ jobs:
           $env:ALKOBRI_ARTIFACTS_DIR = $artDir
           node .\ci\run-controller-e2e.mjs
 
-      - name: Upload Test Evidence Artifacts
+      - name: Upload test evidence (screenshots, report, scrubbed relay log)
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: alkobri-e2e-evidence
-          path: |
-            ci-artifacts/*
-          retention-days: 5
+          name: alkobri-e2e-evidence-${{ github.sha }}
+          path: ci-artifacts/*
+          retention-days: 14
