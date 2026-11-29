@@ -13,6 +13,8 @@ namespace AlKobri.Host
         event Action<byte[]> BinaryFrameReceived;
         event Action Disconnected;
 
+        // Optional relay credential, sent as a WebSocket subprotocol (never in the URL). Not logged.
+        string RelayToken { get; set; }
         Task ConnectAsync(Uri uri, CancellationToken ct);
         Task SendJsonAsync(string jsonText);
         Task SendBinaryAsync(byte[] payload);
@@ -32,6 +34,8 @@ namespace AlKobri.Host
         public event Action<byte[]> BinaryFrameReceived;
         public event Action Disconnected;
 
+        public string RelayToken { get; set; }
+
         public async Task ConnectAsync(Uri uri, CancellationToken ct)
         {
             await CloseCleanAsync().ConfigureAwait(false);
@@ -39,6 +43,11 @@ namespace AlKobri.Host
 
             _ws = new ClientWebSocket();
             _ws.Options.KeepAliveInterval = TimeSpan.FromSeconds(20);
+            if (!string.IsNullOrEmpty(RelayToken))
+            {
+                _ws.Options.AddSubProtocol("alkobri.v1");
+                _ws.Options.AddSubProtocol("tok." + RelayToken);
+            }
             await _ws.ConnectAsync(uri, ct).ConfigureAwait(false);
 
             _loopCts = new CancellationTokenSource();
