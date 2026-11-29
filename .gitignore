@@ -1,0 +1,4 @@
+node_modules/
+worker/.dev.vars
+ci-artifacts/
+wrangler-log*
