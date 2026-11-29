@@ -49,6 +49,9 @@ namespace AlKobri.CiHarness
         [DllImport("user32.dll", CharSet = CharSet.Unicode)]
         private static extern IntPtr SendMessage(IntPtr hWnd, uint msg, IntPtr wParam, StringBuilder lParam);
 
+        [DllImport("user32.dll", CharSet = CharSet.Unicode, EntryPoint = "SendMessageW")]
+        private static extern IntPtr SendMessageStr(IntPtr hWnd, uint msg, IntPtr wParam, string lParam);
+
         [DllImport("user32.dll")]
         private static extern bool MoveWindow(IntPtr hWnd, int x, int y, int w, int h, bool repaint);
 
@@ -68,6 +71,8 @@ namespace AlKobri.CiHarness
         private const uint WM_GETTEXT = 0x000D;
         private const uint WM_GETTEXTLENGTH = 0x000E;
         private const uint WM_CLOSE = 0x0010;
+        private const uint WM_SETTEXT = 0x000C;
+        private const uint EM_GETPASSWORDCHAR = 0x00D2;
 
         [STAThread]
         public static int Main(string[] args)
@@ -100,6 +105,12 @@ namespace AlKobri.CiHarness
                     int pid = int.Parse(args[1]);
                     string buttonSubstr = args[2];
                     return ClickButtonInProcessAndDumpFields(pid, buttonSubstr, json);
+                }
+                if (cmd == "set-relay")
+                {
+                    // set-relay <pid> <url>   (token comes from env ALKOBRI_CI_RELAY_TOKEN, never argv; empty = clear)
+                    int pid = int.Parse(args[1]);
+                    return SetRelayFields(pid, args[2], Environment.GetEnvironmentVariable("ALKOBRI_CI_RELAY_TOKEN") ?? "");
                 }
                 if (cmd == "click-modal")
                 {
@@ -316,6 +327,31 @@ namespace AlKobri.CiHarness
                 Console.WriteLine(json.Serialize(nf));
                 return 1;
             }
+        }
+
+        // Sets the relay URL edit (text contains "://") and the masked token edit (has a password char).
+        // Prints only booleans: never the token.
+        private static bool IsRelayUrlText(string t)
+        {
+            return t != null && t.IndexOf('\n') < 0 && (t.StartsWith("ws://") || t.StartsWith("wss://"));
+        }
+
+        private static int SetRelayFields(int pid, string url, string token)
+        {
+            IntPtr mainWnd = FindProcessTopWindow(pid, "الكوبري");
+            if (mainWnd == IntPtr.Zero) mainWnd = FindProcessTopWindow(pid, null);
+            if (mainWnd == IntPtr.Zero) { Console.WriteLine("{\"ok\":false,\"error\":\"main window not found\"}"); return 1; }
+            bool urlSet = false, tokSet = false;
+            List<IntPtr> kids = GetChildWindows(mainWnd);
+            for (int i = 0; i < kids.Count; i++)
+            {
+                if (GetWndClass(kids[i]).IndexOf("EDIT", StringComparison.OrdinalIgnoreCase) < 0) continue;
+                bool masked = SendMessage(kids[i], EM_GETPASSWORDCHAR, IntPtr.Zero, IntPtr.Zero) != IntPtr.Zero;
+                if (masked) { SendMessageStr(kids[i], WM_SETTEXT, IntPtr.Zero, token); tokSet = true; }
+                else if (IsRelayUrlText(ReadControlText(kids[i]))) { SendMessageStr(kids[i], WM_SETTEXT, IntPtr.Zero, url); urlSet = true; }
+            }
+            Console.WriteLine("{\"ok\":" + ((urlSet && tokSet) ? "true" : "false") + ",\"urlSet\":" + (urlSet ? "true" : "false") + ",\"tokenFieldMasked\":" + (tokSet ? "true" : "false") + "}");
+            return (urlSet && tokSet) ? 0 : 1;
         }
 
         private static int PositionProcessMainWindow(int pid, int x, int y, int w, int h, JavaScriptSerializer json)
