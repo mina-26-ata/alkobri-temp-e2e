@@ -51,3 +51,12 @@ screenStateInBrowser.tilesReceived >= 1, clickAck.status == 0, typeAck.status ==
 notepadActualText equal to the typed phrase, hostProcessExitedCleanly, no stuck keys.
 prebuilt/ contains .NET-SDK-built alkobri.exe and WinUiTestHelper.exe for convenience; they are
 UNTESTED. The workflow rebuilds from source and does not use them.
+
+## v0.3.3 proposed workflow (NOT yet committed or run on Windows)
+- Version identity: package.json 0.3.3. The tested record stays v0.3.2 = repo commit 663cf0f = run #3.
+- Dependencies pinned: package-lock.json + `npm ci`, wrangler 4.169.0 exact, Node 22.12.0, the three GitHub Actions pinned to commit SHAs.
+- The E2E now runs the real worker on workerd (`wrangler dev --local`) with a random per-run RELAY_TOKEN (worker/.dev.vars, deleted at the end, never logged; the wrangler log is scrubbed before upload).
+- Negative checks before the happy path: raw WebSocket (no subprotocol / no token / wrong token / token without alkobri.v1 refused, correct accepted); controller with a wrong token refused; the real C# host with a MISSING and a WRONG token must report a connection failure, generate no pairing code, show no approval modal, and a correct-token controller in that room gets "host not online", zero frames.
+- Then the full flow with the correct token typed into the masked field (helper `set-relay`, token via env var, never argv).
+- Artifacts: `alkobri-exe-<sha>` (the exact Windows-built alkobri.exe, SHA256SUMS.txt, BUILD-INFO.txt) uploaded right after the build, and `alkobri-e2e-evidence-<sha>` (all screenshots, e2e-report.json, scrubbed wrangler log). Retention 14 days.
+- Not verifiable here: wrangler/workerd start-up on windows-2022, the C# AddSubProtocol path, the new helper command, UI layout. Those are exactly what the run would test.
