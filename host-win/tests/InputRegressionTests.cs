@@ -90,6 +90,58 @@ public static class InputRegressionTests
         Check(releasedCtrl, "held Ctrl is released when input stops (works without a shared-memory name)");
         ex2.Dispose();
 
+        // ---- held-button ops ----
+        long saveLease = NativeInputExecutor.HoldLeaseMs, saveMax = NativeInputExecutor.HoldMaxMs;
+        NativeInputExecutor.HoldLeaseMs = 300; NativeInputExecutor.HoldMaxMs = 900;
+        List<WinInputStruct[]> hc = new List<WinInputStruct[]>();
+        NativeInputExecutor hx = new NativeInputExecutor(null, delegate(WinInputStruct[] b) { hc.Add(b); return (uint)b.Length; }, delegate { return true; });
+        InputExecutionResult h0 = hx.ExecuteCommand(Cmd("mouse_hold_begin", "x", 10, "y", 10, "button", "left"), primary, virt);
+        Check(h0.AckStatus != NativeInputExecutor.AckOk && hc.Count == 0, "hold refused before session approved");
+        hx.ResumeInput();
+        InputExecutionResult h1 = hx.ExecuteCommand(Cmd("mouse_hold_begin", "x", 10, "y", 10, "button", "left"), primary, virt);
+        Check(h1.AckStatus == NativeInputExecutor.AckOk && hc.Count == 1 && hc[0].Length == 2, "hold begin sends move+down");
+        InputExecutionResult h2 = hx.ExecuteCommand(Cmd("mouse_hold_begin", "x", 10, "y", 10, "button", "left"), primary, virt);
+        Check(h2.AckStatus == NativeInputExecutor.AckHoldStateError && hc.Count == 1, "second begin rejected");
+        InputExecutionResult h3 = hx.ExecuteCommand(Cmd("mouse_click", "x", 20, "y", 20), primary, virt);
+        Check(h3.AckStatus == NativeInputExecutor.AckHoldStateError && hc.Count == 1, "no other input during a hold");
+        InputExecutionResult h4 = hx.ExecuteCommand(Cmd("mouse_hold_move", "x", 50, "y", 50), primary, virt);
+        Check(h4.AckStatus == NativeInputExecutor.AckOk && hc.Count == 2, "hold move works");
+        InputExecutionResult h5 = hx.ExecuteCommand(Cmd("mouse_hold_move", "x", 5000, "y", 50), primary, virt);
+        Check(h5.AckStatus == NativeInputExecutor.AckOutOfBounds && hc.Count == 2, "hold move out of bounds rejected");
+        InputExecutionResult h6 = hx.ExecuteCommand(Cmd("mouse_hold_end", "x", 60, "y", 60), primary, virt);
+        Check(h6.AckStatus == NativeInputExecutor.AckOk && hc.Count == 4 && hc[3].Length == 1 && (hc[3][0].U.Mi.DwFlags & NativeInputExecutor.MouseLeftUp) != 0, "hold end moves then releases left");
+        InputExecutionResult h7 = hx.ExecuteCommand(Cmd("mouse_hold_end"), primary, virt);
+        Check(h7.AckStatus == NativeInputExecutor.AckHoldStateError, "end without hold rejected");
+        InputExecutionResult h8 = hx.ExecuteCommand(Cmd("mouse_click", "x", 20, "y", 20), primary, virt);
+        Check(h8.AckStatus == NativeInputExecutor.AckOk, "normal input works after hold ends");
+
+        // lease expiry releases the button
+        int n0 = hc.Count;
+        hx.ExecuteCommand(Cmd("mouse_hold_begin", "x", 10, "y", 10, "button", "right"), primary, virt);
+        System.Threading.Thread.Sleep(450);
+        InputExecutionResult e1 = hx.ExecuteCommand(Cmd("mouse_hold_renew"), primary, virt);
+        bool relRight = false;
+        for (int i = n0; i < hc.Count; i++) foreach (WinInputStruct e in hc[i]) if ((e.U.Mi.DwFlags & NativeInputExecutor.MouseRightUp) != 0) relRight = true;
+        Check(e1.AckStatus == NativeInputExecutor.AckHoldExpired && relRight, "lease expiry releases right button");
+
+        // renew keeps it alive, total cap still releases
+        hx.ExecuteCommand(Cmd("mouse_hold_begin", "x", 10, "y", 10, "button", "left"), primary, virt);
+        bool alive = true;
+        for (int k = 0; k < 4; k++) { System.Threading.Thread.Sleep(200); if (hx.ExecuteCommand(Cmd("mouse_hold_renew"), primary, virt).AckStatus != NativeInputExecutor.AckOk) { alive = (k >= 3) ? alive : false; break; } }
+        Check(alive, "renew keeps hold alive inside the cap");
+        System.Threading.Thread.Sleep(250);
+        Check(hx.ExecuteCommand(Cmd("mouse_hold_renew"), primary, virt).AckStatus == NativeInputExecutor.AckHoldExpired, "total cap releases even when renewed");
+
+        // StopInput releases a live hold
+        hx.ExecuteCommand(Cmd("mouse_hold_begin", "x", 10, "y", 10, "button", "left"), primary, virt);
+        int n1 = hc.Count;
+        hx.StopInput();
+        bool relLeft = false;
+        for (int i = n1; i < hc.Count; i++) foreach (WinInputStruct e in hc[i]) if ((e.U.Mi.DwFlags & NativeInputExecutor.MouseLeftUp) != 0) relLeft = true;
+        Check(relLeft, "StopInput releases a held button");
+        hx.Dispose();
+        NativeInputExecutor.HoldLeaseMs = saveLease; NativeInputExecutor.HoldMaxMs = saveMax;
+
         Console.WriteLine(failures == 0 ? "ALL INPUT REGRESSION TESTS PASSED" : failures + " FAILURE(S)");
         return failures == 0 ? 0 : 1;
     }
