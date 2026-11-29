@@ -19,6 +19,7 @@ namespace AlKobri.Host
         private readonly JavaScriptSerializer _json = new JavaScriptSerializer();
 
         private readonly TextBox _txtRelayUrl;
+        private readonly TextBox _txtRelayToken;
         private readonly TextBox _txtRoomId;
         private readonly TextBox _txtPairCode;
         private readonly Button _btnToggleListen;
@@ -47,7 +48,7 @@ namespace AlKobri.Host
             _inputExecutor = new NativeInputExecutor(null, null, null);
 
             Text = "الكوبري (Al-Kobri) — مضيف مشاركة الشاشة والتحكم بيدك";
-            Size = new Size(640, 560);
+            Size = new Size(640, 596);
             FormBorderStyle = FormBorderStyle.FixedSingle;
             MaximizeBox = false;
             StartPosition = FormStartPosition.CenterScreen;
@@ -78,6 +79,18 @@ namespace AlKobri.Host
                 Text = string.IsNullOrEmpty(_state.RelayBaseUrl) ? "ws://127.0.0.1:8787" : _state.RelayBaseUrl
             };
 
+            Label lblToken = new Label { Text = "مفتاح الوسيط (اختياري، مخفي):", Bounds = new Rectangle(405, 132, 200, 24) };
+            _txtRelayToken = new TextBox
+            {
+                Bounds = new Rectangle(20, 130, 380, 28),
+                BackColor = Color.FromArgb(30, 41, 59),
+                ForeColor = Color.White,
+                BorderStyle = BorderStyle.FixedSingle,
+                RightToLeft = RightToLeft.No,
+                UseSystemPasswordChar = true,
+                Text = _state.RelayToken ?? string.Empty
+            };
+
             Label lblRoom = new Label { Text = "معرّف الغرفة (Room ID):", Bounds = new Rectangle(430, 96, 175, 24) };
             _txtRoomId = new TextBox
             {
@@ -92,43 +105,43 @@ namespace AlKobri.Host
             Button btnCopyRoom = MakeButton("نسخ الغرفة", new Rectangle(20, 93, 92, 29), Color.FromArgb(51, 65, 85));
             btnCopyRoom.Click += delegate { CopyTextSafe(_txtRoomId.Text); };
 
-            _btnToggleListen = MakeButton("فتح الاستقبال", new Rectangle(320, 134, 285, 36), Color.FromArgb(14, 165, 233));
+            _btnToggleListen = MakeButton("فتح الاستقبال", new Rectangle(320, 170, 285, 36), Color.FromArgb(14, 165, 233));
             _btnToggleListen.ForeColor = Color.Black;
             _btnToggleListen.Click += delegate { ToggleListeningAsync(); };
 
-            _btnStopSession = MakeButton("إيقاف فوري للجلسة", new Rectangle(20, 134, 290, 36), Color.FromArgb(239, 68, 68));
+            _btnStopSession = MakeButton("إيقاف فوري للجلسة", new Rectangle(20, 170, 290, 36), Color.FromArgb(239, 68, 68));
             _btnStopSession.Enabled = false;
             _btnStopSession.Click += delegate { StopActiveSession("E_HOST_STOPPED"); };
 
-            Label lblPair = new Label { Text = "رمز اقتران لمرة واحدة (5 دقائق):", Bounds = new Rectangle(410, 184, 195, 24) };
+            Label lblPair = new Label { Text = "رمز اقتران لمرة واحدة (5 دقائق):", Bounds = new Rectangle(410, 220, 195, 24) };
             _txtPairCode = new TextBox
             {
-                Bounds = new Rectangle(215, 182, 190, 28),
+                Bounds = new Rectangle(215, 218, 190, 28),
                 ReadOnly = true,
                 BackColor = Color.FromArgb(30, 41, 59),
                 ForeColor = Color.FromArgb(34, 197, 94),
                 BorderStyle = BorderStyle.FixedSingle,
                 RightToLeft = RightToLeft.No
             };
-            Button btnGenPair = MakeButton("توليد رمز", new Rectangle(118, 181, 90, 29), Color.FromArgb(51, 65, 85));
+            Button btnGenPair = MakeButton("توليد رمز", new Rectangle(118, 217, 90, 29), Color.FromArgb(51, 65, 85));
             btnGenPair.Click += delegate { GeneratePairingCode(); };
-            Button btnCopyPair = MakeButton("نسخ الرمز", new Rectangle(20, 181, 90, 29), Color.FromArgb(51, 65, 85));
+            Button btnCopyPair = MakeButton("نسخ الرمز", new Rectangle(20, 217, 90, 29), Color.FromArgb(51, 65, 85));
             btnCopyPair.Click += delegate { CopyTextSafe(_txtPairCode.Text); };
 
-            Label lblPairedList = new Label { Text = "المساعدون المقترنون المسموح لهم بطلب جلسة:", Bounds = new Rectangle(300, 224, 305, 24) };
+            Label lblPairedList = new Label { Text = "المساعدون المقترنون المسموح لهم بطلب جلسة:", Bounds = new Rectangle(300, 260, 305, 24) };
             _lstPaired = new ListBox
             {
-                Bounds = new Rectangle(145, 250, 460, 105),
+                Bounds = new Rectangle(145, 286, 460, 105),
                 BackColor = Color.FromArgb(30, 41, 59),
                 ForeColor = Color.White,
                 BorderStyle = BorderStyle.FixedSingle
             };
-            Button btnRevoke = MakeButton("إلغاء الاقتران", new Rectangle(20, 250, 115, 36), Color.FromArgb(185, 28, 28));
+            Button btnRevoke = MakeButton("إلغاء الاقتران", new Rectangle(20, 286, 115, 36), Color.FromArgb(185, 28, 28));
             btnRevoke.Click += delegate { RevokeSelectedPeer(); };
 
             _txtLog = new TextBox
             {
-                Bounds = new Rectangle(20, 370, 585, 135),
+                Bounds = new Rectangle(20, 406, 585, 135),
                 Multiline = true,
                 ReadOnly = true,
                 ScrollBars = ScrollBars.Vertical,
@@ -139,7 +152,7 @@ namespace AlKobri.Host
 
             Controls.AddRange(new Control[]
             {
-                _lblSessionBanner, lblRelay, _txtRelayUrl, lblRoom, _txtRoomId, btnCopyRoom,
+                _lblSessionBanner, lblRelay, _txtRelayUrl, lblToken, _txtRelayToken, lblRoom, _txtRoomId, btnCopyRoom,
                 _btnToggleListen, _btnStopSession, lblPair, _txtPairCode, btnGenPair, btnCopyPair,
                 lblPairedList, _lstPaired, btnRevoke, _txtLog
             });
@@ -216,7 +229,10 @@ namespace AlKobri.Host
             string baseUrl = _txtRelayUrl.Text.Trim().TrimEnd('/');
             if (string.IsNullOrEmpty(baseUrl)) return;
             _state.RelayBaseUrl = baseUrl;
+            string relayToken = _txtRelayToken.Text.Trim();
+            _state.RelayToken = relayToken;
             _store.Save(_state);
+            _transport.RelayToken = relayToken;
 
             string fullUrl = baseUrl.Contains("/ws/room/")
                 ? baseUrl
@@ -236,7 +252,9 @@ namespace AlKobri.Host
             }
             catch (Exception ex)
             {
-                AppendLog("فشل الاتصال بالوسيط: " + ex.Message);
+                string safeMsg = ex.Message ?? string.Empty;
+                if (!string.IsNullOrEmpty(relayToken)) safeMsg = safeMsg.Replace(relayToken, "[REDACTED]");
+                AppendLog("فشل الاتصال بالوسيط: " + safeMsg);
             }
             finally
             {
