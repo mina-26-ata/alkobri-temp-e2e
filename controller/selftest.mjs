@@ -1,6 +1,7 @@
 // Headless self-test: real local relay over real WebSockets + JS host model + the controller HTTP API.
 // Proves the controller flow (pair -> session -> frames -> click/type -> end) incl. heartbeat and PNG output.
 // It does NOT test the C# host, SendInput, or screen capture (Windows only).
+import { identityFromSeed } from "./alkobri-controller.mjs";
 import assert from "node:assert/strict";
 import { mkdtempSync, writeFileSync } from "node:fs";
 import os from "node:os";
@@ -92,4 +93,14 @@ await waitFor(() => host.state === "PENDING_SESSION_APPROVAL");
 await host.approveSession();
 assert.equal((await s2P).state, "ACTIVE_SESSION");
 console.log("SELFTEST PASS: API auth/origin/host checks, pair, session, tiles->PNG, click, type, OOB reject, heartbeat, end, persisted re-session");
+{
+  const seed = new Uint8Array(32).fill(7);
+  const a = await identityFromSeed(seed), b = await identityFromSeed(seed), c = await identityFromSeed(new Uint8Array(32).fill(8));
+  const sp = async (k) => Buffer.from(await crypto.subtle.exportKey("spki", k.publicKey)).toString("hex");
+  if ((await sp(a)) !== (await sp(b))) throw new Error("seed identity not deterministic");
+  if ((await sp(a)) === (await sp(c))) throw new Error("different seeds gave same identity");
+  const sig = await crypto.subtle.sign({ name: "ECDSA", hash: "SHA-256" }, a.privateKey, new Uint8Array([1,2,3]));
+  if (!(await crypto.subtle.verify({ name: "ECDSA", hash: "SHA-256" }, b.publicKey, sig, new Uint8Array([1,2,3])))) throw new Error("seed identity sign/verify failed");
+  console.log("SEED IDENTITY PASS: deterministic, distinct per seed, sign/verify ok");
+}
 process.exit(0);
