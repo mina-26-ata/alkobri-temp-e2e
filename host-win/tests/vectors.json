@@ -1,0 +1,72 @@
+{
+ "note": "Cross-check vectors for a C# port. Frames are hex of the inner frame (before encryption).",
+ "frames": [
+  {
+   "name": "list root",
+   "hex": "200000000101000000027b7d"
+  },
+  {
+   "name": "read a.txt",
+   "hex": "200000000203000000277b2270617468223a22612e747874222c226f6666736574223a302c226c656e677468223a31367d"
+  },
+  {
+   "name": "put chunk",
+   "hex": "200000000304000000a07b2270617468223a226e2e747874222c226d6f6465223a22637265617465222c2275706c6f61644964223a2275705f3132333435363738222c22736571223a302c22746f74616c223a312c2273697a65223a332c22736861323536223a2261616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161227d010203"
+  },
+  {
+   "name": "ok result",
+   "hex": "2100000003000000000d7b22646f6e65223a747275657d"
+  }
+ ],
+ "pathReject": [
+  "../x",
+  "a/../../x",
+  "/etc/passwd",
+  "C:/Windows/x",
+  "c:x",
+  "//server/share/x",
+  "a\\b",
+  "a//b",
+  "a/./b",
+  "",
+  "a/",
+  "con",
+  "NUL.txt",
+  "a/COM1",
+  "file.txt.",
+  "file ",
+  "a:b",
+  "x.txt:stream",
+  "a/.alkobri/log.jsonl",
+  ".ALKOBRI/x",
+  "PROGRA~1/x",
+  "a?b",
+  "a*b"
+ ],
+ "pathAccept": [
+  "a.txt",
+  "dir/sub/file.py",
+  "مشروع/ملف.txt",
+  "a-b_c.d"
+ ],
+ "status": {
+  "OK": 0,
+  "BAD_FRAME": 1,
+  "BAD_PATH": 2,
+  "NOT_FOUND": 3,
+  "EXISTS": 4,
+  "CONFLICT": 5,
+  "TOO_LARGE": 6,
+  "HASH_MISMATCH": 7,
+  "DISABLED": 8,
+  "UNKNOWN_OP": 9,
+  "IO_ERROR": 10,
+  "BUSY": 11
+ },
+ "ops": {
+  "LIST": 1,
+  "STAT": 2,
+  "READ": 3,
+  "PUT": 4
+ }
+}
