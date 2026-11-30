@@ -1,0 +1,27 @@
+name: bg-windows-tests
+
+# One manual run at a time (workflow_dispatch only): no automatic CI on push.
+on:
+  workflow_dispatch:
+
+jobs:
+  windows-boundary-tests:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Compile engine checks (in-box csc.exe, C# 5)
+        shell: cmd
+        run: '"%WINDIR%\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /nologo /langversion:5 /out:BgFsTests.exe host-win\src\BgJson.cs host-win\src\BgFrames.cs host-win\src\BgPathJail.cs host-win\src\BgFsEngine.cs host-win\tests\BgFsTests.cs'
+
+      - name: Run engine checks (35 checks + vectors)
+        shell: cmd
+        run: BgFsTests.exe host-win\tests\vectors.json
+
+      - name: Compile Windows boundary tests (in-box csc.exe, C# 5)
+        shell: cmd
+        run: '"%WINDIR%\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /nologo /langversion:5 /out:BgFsWindowsTests.exe host-win\src\BgJson.cs host-win\src\BgFrames.cs host-win\src\BgPathJail.cs host-win\src\BgFsEngine.cs host-win\tests-windows\BgFsWindowsTests.cs'
+
+      - name: Run Windows boundary tests (8 checks, runner temp)
+        shell: cmd
+        run: BgFsWindowsTests.exe
