@@ -127,7 +127,8 @@ public static class BgFsWindowsTests
         {
             BgFrame r = PutFile(eng, "held.txt", "v2", "edit", Sha("v1"));
             if (r.Code != BgStatus.Conflict) ok = false;
-            if (ReadText(target) != "v1") ok = false;
+            // NOTE: on Windows a FileShare.None hold also blocks this process's own new opens, so the
+            // content check must wait until after the hold is released (found on windows-latest CI).
         }
         if (ReadText(target) != "v1") ok = false;
         Check(ok, "file held exclusively elsewhere: edit refused, content untouched");
@@ -148,8 +149,9 @@ public static class BgFsWindowsTests
             try { File.Replace(staging, target, null); ok = false; }
             catch (IOException) { }
             catch (Exception e) { Console.WriteLine("  unexpected File.Replace failure type: " + e.GetType().FullName); ok = false; }
-            if (ReadText(target) != "old") ok = false;
+            // Content check happens after release: FileShare.None blocks our own reads too.
         }
+        if (ReadText(target) != "old") ok = false;
         File.Delete(staging);
         Check(ok, "File.Replace on a held file throws IOException and changes nothing");
     }
