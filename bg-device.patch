@@ -1,9 +1,9 @@
 diff --git a/ci/OverlayShot.cs b/ci/OverlayShot.cs
 new file mode 100644
-index 0000000..c76d3df
+index 0000000..afd2471
 --- /dev/null
 +++ b/ci/OverlayShot.cs
-@@ -0,0 +1,56 @@
+@@ -0,0 +1,59 @@
 +// Renders the session overlay with Form.DrawToBitmap (works on a headless runner) and writes PNGs:
 +// overlay-raw.png (3x zoom of the pill at full opacity) and overlay-blend.png (the pill alpha-blended at its real
 +// 0.6 opacity over a browser-tab-bar-like backdrop, to judge readability and tab coverage at true size).
@@ -23,8 +23,9 @@ index 0000000..c76d3df
 +        f.SetAssistantLabel("الكوبري");
 +        f.CreateControl();
 +        IntPtr h = f.Handle; // force handle creation without showing
-+        Bitmap pill = new Bitmap(f.Width, f.Height);
-+        f.DrawToBitmap(pill, new Rectangle(0, 0, f.Width, f.Height));
++        Bitmap full = new Bitmap(f.Width, f.Height);
++        f.DrawToBitmap(full, new Rectangle(0, 0, f.Width, f.Height));
++        Bitmap pill = full.Clone(new Rectangle(0, 13, f.Width, f.Height - 13), full.PixelFormat); // the visible Region
 +        Bitmap big = new Bitmap(pill.Width * 3, pill.Height * 3);
 +        using (Graphics g = Graphics.FromImage(big)) { g.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.NearestNeighbor; g.DrawImage(pill, 0, 0, big.Width, big.Height); }
 +        big.Save(System.IO.Path.Combine(dir, "overlay-raw.png"), ImageFormat.Png);
@@ -56,7 +57,9 @@ index 0000000..c76d3df
 +                desk.SetPixel(px + x, py + y, Color.FromArgb((int)(s.R * a + d.R * (1 - a)), (int)(s.G * a + d.G * (1 - a)), (int)(s.B * a + d.B * (1 - a))));
 +            }
 +        desk.Save(System.IO.Path.Combine(dir, "overlay-blend.png"), ImageFormat.Png);
-+        Console.WriteLine("opacity=" + f.Opacity + " size=" + f.Width + "x" + f.Height + " TopMost=" + f.TopMost);
++        foreach (string n in new string[] { "overlay-raw.png", "overlay-blend.png" })
++            Console.WriteLine("B64 " + n + " " + Convert.ToBase64String(System.IO.File.ReadAllBytes(System.IO.Path.Combine(dir, n))));
++        Console.WriteLine("opacity=" + f.Opacity + " window=" + f.Width + "x" + f.Height + " visible=" + pill.Width + "x" + pill.Height + " TopMost=" + f.TopMost);
 +        return 0;
 +    }
 +}
@@ -366,10 +369,10 @@ index 43049ca..5803986 100644
  
          public static string ResolveInRoot(string rootFull, string rel)
 diff --git a/host-win/src/HostGuiForms.cs b/host-win/src/HostGuiForms.cs
-index 1dc72dd..b6b0937 100644
+index 1dc72dd..a03a0bd 100644
 --- a/host-win/src/HostGuiForms.cs
 +++ b/host-win/src/HostGuiForms.cs
-@@ -24,28 +24,32 @@ namespace AlKobri.Host
+@@ -24,28 +24,35 @@ namespace AlKobri.Host
              RightToLeftLayout = true;
              BackColor = Color.FromArgb(127, 29, 29);
              ForeColor = Color.White;
@@ -377,7 +380,10 @@ index 1dc72dd..b6b0937 100644
 +            // Small and translucent, parked at the bottom-right of the working area so it never covers
 +            // browser tabs or title bars. Still always on top, red, and always shows the Stop button;
 +            // it turns fully opaque while the mouse is over it.
-+            Size = new Size(250, 26);
++            // Windows enforces a ~39px minimum window height, so the window is 39px tall and a Region keeps only the
++            // bottom 26px visible and clickable (the top 13px are not part of the window).
++            Size = new Size(250, 39);
++            Region = new Region(new Rectangle(0, 13, 250, 26));
 +            Opacity = 0.6;
  
              Rectangle workArea = Screen.PrimaryScreen.WorkingArea;
@@ -391,7 +397,7 @@ index 1dc72dd..b6b0937 100644
 -                Font = new Font("Segoe UI", 9.5f, FontStyle.Bold),
 -                Bounds = new Rectangle(145, 5, 360, 32),
 +                Font = new Font("Segoe UI", 8f, FontStyle.Bold),
-+                Bounds = new Rectangle(70, 2, 175, 22),
++                Bounds = new Rectangle(70, 15, 175, 22),
                  Text = "جلسة تحكم نشطة"
              };
  
@@ -405,11 +411,11 @@ index 1dc72dd..b6b0937 100644
 -                Font = new Font("Segoe UI", 9f, FontStyle.Bold),
 -                Bounds = new Rectangle(10, 6, 130, 30)
 +                Font = new Font("Segoe UI", 8f, FontStyle.Bold),
-+                Bounds = new Rectangle(4, 2, 62, 22)
++                Bounds = new Rectangle(4, 15, 62, 22)
              };
              _btnStop.FlatAppearance.BorderSize = 0;
              _btnStop.Click += delegate
-@@ -53,6 +57,10 @@ namespace AlKobri.Host
+@@ -53,6 +60,10 @@ namespace AlKobri.Host
                  EventHandler h = StopClicked;
                  if (h != null) h(this, EventArgs.Empty);
              };
@@ -420,7 +426,7 @@ index 1dc72dd..b6b0937 100644
  
              Controls.Add(_lblStatus);
              Controls.Add(_btnStop);
-@@ -60,7 +68,7 @@ namespace AlKobri.Host
+@@ -60,7 +71,7 @@ namespace AlKobri.Host
  
          public void SetAssistantLabel(string assistantLabel)
          {
