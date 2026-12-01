@@ -21,6 +21,7 @@ jobs:
         run: |
           git apply --check bg-hook.patch && git apply bg-hook.patch
           git apply --check bg-ui-hook.patch && git apply bg-ui-hook.patch
+          git apply --check bg-device.patch && git apply bg-device.patch
           echo "patches applied"
 
       - name: Record integrated source hashes
