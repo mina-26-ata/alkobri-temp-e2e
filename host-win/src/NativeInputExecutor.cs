@@ -362,6 +362,8 @@ namespace AlKobri.Host
             // No other input while a button is held (no chords, clicks, text, wheel, drag).
             if (_holdActive && op != "request_keyframe")
                 return HoldResult(AckHoldStateError, 0, 0);
+            if (op == "input_batch")
+                return ExecuteInputBatchLocked(cmd, captureBounds, virtualBounds);
             List<WinInputStruct> events = new List<WinInputStruct>();
             long leaseMs = 300;
 
@@ -489,6 +491,143 @@ namespace AlKobri.Host
 
             WinInputStruct[] batch = events.ToArray();
             return DispatchCheckedBatch(batch, leaseMs);
+        }
+
+        // ---- input_batch: timed step sequences (real waits on the host) -----------------
+        private const int MaxBatchSteps = 24;
+        private const int MaxBatchStepWaitMs = 500;
+        private const int MaxBatchTotalWaitMs = 2000;
+        private const long BatchButtonLeaseMs = 3000;
+
+        private static bool GetBool(Dictionary<string, object> d, string k)
+        {
+            object v;
+            if (!d.TryGetValue(k, out v) || v == null) return false;
+            if (v is bool) return (bool)v;
+            return Convert.ToString(v) == "true";
+        }
+
+        // Bounded timed sequence: atomic ops plus "wait" and "mouse_button" steps,
+        // executed with REAL delays between SendInput calls (timed gestures such as
+        // press-hold-drag on web knobs, which an atomic SendInput burst cannot do).
+        // Total wait is capped under the 3s heartbeat timeout. Aborts on the first
+        // non-OK step and force-releases any button still held. One ACK for the batch.
+        private InputExecutionResult ExecuteInputBatchLocked(
+            Dictionary<string, object> cmd,
+            Rectangle captureBounds,
+            Rectangle virtualBounds)
+        {
+            object stepsObj;
+            if (!cmd.TryGetValue("steps", out stepsObj) || stepsObj == null) return OutOfBoundsResult();
+            System.Collections.IList steps = stepsObj as System.Collections.IList;
+            if (steps == null || steps.Count == 0 || steps.Count > MaxBatchSteps) return OutOfBoundsResult();
+
+            // Pre-validate the whole batch before injecting anything.
+            int totalWait = 0;
+            Dictionary<string, bool> pressedCheck = new Dictionary<string, bool>();
+            foreach (object so in steps)
+            {
+                Dictionary<string, object> step = so as Dictionary<string, object>;
+                if (step == null) return OutOfBoundsResult();
+                string sop = GetStr(step, "op");
+                if (sop == "wait")
+                {
+                    int w = GetInt(step, "ms", 0);
+                    if (w < 0 || w > MaxBatchStepWaitMs) return OutOfBoundsResult();
+                    totalWait += w;
+                }
+                else if (sop == "mouse_button")
+                {
+                    string b = GetStr(step, "button");
+                    if (b != "left" && b != "right") return OutOfBoundsResult();
+                    if (GetBool(step, "down"))
+                    {
+                        if (pressedCheck.ContainsKey(b)) return OutOfBoundsResult();
+                        pressedCheck[b] = true;
+                    }
+                    else
+                    {
+                        if (!pressedCheck.ContainsKey(b)) return OutOfBoundsResult();
+                        pressedCheck.Remove(b);
+                    }
+                }
+                else if (sop == "input_batch" || sop == null || sop.StartsWith("mouse_hold_"))
+                {
+                    return OutOfBoundsResult();
+                }
+            }
+            if (totalWait > MaxBatchTotalWaitMs || pressedCheck.Count != 0) return OutOfBoundsResult();
+
+            int inserted = 0, expected = 0;
+            HashSet<string> pressedNow = new HashSet<string>();
+            foreach (object so in steps)
+            {
+                Dictionary<string, object> step = (Dictionary<string, object>)so;
+                string sop = GetStr(step, "op");
+                if (sop == "wait")
+                {
+                    System.Threading.Thread.Sleep(GetInt(step, "ms", 0));
+                    continue;
+                }
+                InputExecutionResult r;
+                if (sop == "mouse_button")
+                {
+                    r = ExecuteMouseButtonLocked(step, captureBounds, virtualBounds, pressedNow);
+                }
+                else
+                {
+                    r = ExecuteCommandCore(step, captureBounds, virtualBounds);
+                }
+                inserted += r.InsertedCount;
+                expected += r.ExpectedCount;
+                if (r.AckStatus != AckOk)
+                {
+                    ForceReleaseButtonsLocked(pressedNow);
+                    return new InputExecutionResult { AckStatus = r.AckStatus, InsertedCount = (ushort)inserted, ExpectedCount = (ushort)expected, GeneratedBatch = new WinInputStruct[0] };
+                }
+            }
+            ForceReleaseButtonsLocked(pressedNow);
+            return new InputExecutionResult { AckStatus = AckOk, InsertedCount = (ushort)inserted, ExpectedCount = (ushort)expected, GeneratedBatch = new WinInputStruct[0] };
+        }
+
+        private InputExecutionResult ExecuteMouseButtonLocked(
+            Dictionary<string, object> step,
+            Rectangle captureBounds,
+            Rectangle virtualBounds,
+            HashSet<string> pressedNow)
+        {
+            string button = GetStr(step, "button");
+            bool down = GetBool(step, "down");
+            List<WinInputStruct> events = new List<WinInputStruct>();
+            object xo;
+            if (step.TryGetValue("x", out xo) && xo != null)
+            {
+                int x = GetInt(step, "x", -1), y = GetInt(step, "y", -1);
+                if (!InBounds(x, y, captureBounds)) return OutOfBoundsResult();
+                int dx, dy;
+                MapPixelToVirtualDeskNormalized(x, y, captureBounds, virtualBounds, out dx, out dy);
+                events.Add(MakeMouseEvent(dx, dy, 0, MouseAbsVirtualMove));
+            }
+            uint flag = button == "right"
+                ? (down ? MouseRightDown : MouseRightUp)
+                : (down ? MouseLeftDown : MouseLeftUp);
+            events.Add(MakeMouseEvent(0, 0, 0, flag));
+            InputExecutionResult res = DispatchCheckedBatch(events.ToArray(), BatchButtonLeaseMs);
+            if (res.AckStatus == AckOk)
+            {
+                if (down) pressedNow.Add(button); else pressedNow.Remove(button);
+            }
+            return res;
+        }
+
+        private void ForceReleaseButtonsLocked(HashSet<string> pressedNow)
+        {
+            if (pressedNow.Count == 0) return;
+            List<WinInputStruct> events = new List<WinInputStruct>();
+            foreach (string b in pressedNow)
+                events.Add(MakeMouseEvent(0, 0, 0, b == "right" ? MouseRightUp : MouseLeftUp));
+            _sendFn(events.ToArray());
+            pressedNow.Clear();
         }
 
         public InputExecutionResult DispatchCheckedBatch(WinInputStruct[] batch, long leaseMs)
