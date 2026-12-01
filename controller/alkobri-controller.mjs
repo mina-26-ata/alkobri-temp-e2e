@@ -265,6 +265,7 @@ export function startApi(ctl, port = 8790, { token = randomBytes(32).toString("h
         case "/move": return send(200, ack(await a.move(b.x, b.y)));
         case "/drag": return send(200, ack(await a.drag(b.fromX, b.fromY, b.toX, b.toY, b.durationMs || 250)));
         case "/wheel": return send(200, ack(await a.wheel(b.x, b.y, b.dy, b.dx || 0)));
+        case "/batch": return send(200, ack(await a.batch(b.steps)));
         case "/key": return send(200, ack(await a.keyChord(b.mods || [], b.key)));
         case "/type": return send(200, ack(await a.typeText(b.text)));
         case "/end": return send(200, await ctl.end());
