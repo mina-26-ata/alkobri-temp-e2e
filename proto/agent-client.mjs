@@ -426,6 +426,14 @@ export class AutomatedAssistantClient {
     return this._sendCommandAndWaitAck({ op: "mouse_wheel", x, y, dy, dx });
   }
 
+  // input_batch: one INPUT_CMD carrying a bounded step list; the host executes the
+  // steps with REAL waits between them (timed gestures) and ACKs once at the end.
+  // Steps: atomic ops (mouse_move/mouse_click/mouse_drag/mouse_wheel/key_chord/text_type),
+  // { op: "wait", ms }, { op: "mouse_button", button, down, x?, y? }.
+  async batch(steps) {
+    return this._sendCommandAndWaitAck({ op: "input_batch", steps });
+  }
+
   async keyChord(mods, key) {
     return this._sendCommandAndWaitAck({ op: "key_chord", mods, key });
   }
