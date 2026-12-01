@@ -295,7 +295,10 @@ namespace AlKobri.Host
             {
                 if (!IsHex64(baseHash)) throw new BgOpException(BgStatus.BadFrame, "baseSha256 required for edit");
                 long csz; string cur = StatFile(rel, out csz);
-                if (Sha256Hex(ReadAllShared(cur)) != baseHash) throw new BgOpException(BgStatus.Conflict, "file changed since it was read");
+                // A FileShare.None hold blocks even this shared read on Windows; a lock is a concurrency
+                // condition, so it must surface as Conflict (retry-able), never as a generic IO error.
+                try { if (Sha256Hex(ReadAllShared(cur)) != baseHash) throw new BgOpException(BgStatus.Conflict, "file changed since it was read"); }
+                catch (IOException) { throw new BgOpException(BgStatus.Conflict, "file is locked by another program, nothing written"); }
             }
             string part = Path.Combine(Path.Combine(_ctrl, "staging"), uploadId + ".part");
             using (FileStream fs = new FileStream(part, FileMode.CreateNew, FileAccess.Write, FileShare.None)) { }
