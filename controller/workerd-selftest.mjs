@@ -78,6 +78,8 @@ assert.equal(px(5, 5)[0], 0, "outside tile stays black");
 const c = await post("/click", { x: 100, y: 50 }); assert.equal(c.ok, true, JSON.stringify(c));
 const t = await post("/type", { text: "مرحبا Hello" }); assert.equal(t.ok, true, JSON.stringify(t));
 const oob = await post("/click", { x: 999, y: 999 }); assert.equal(oob.ok, false);
+const bt = await post("/batch", { steps: [{ op: "mouse_button", button: "left", down: true, x: 100, y: 50 }, { op: "wait", ms: 60 }, { op: "mouse_move", x: 120, y: 60 }, { op: "wait", ms: 60 }, { op: "mouse_button", button: "left", down: false }] }); assert.equal(bt.ok, true, JSON.stringify(bt));
+const badBt = await post("/batch", { steps: [{ op: "mouse_button", button: "left", down: true }] }); assert.equal(badBt.ok, false);
 await new Promise((r) => setTimeout(r, 2500)); // heartbeat keeps running
 assert.equal(ctl.state().state, "ACTIVE_SESSION");
 assert.equal((await post("/end")).ok, true);
