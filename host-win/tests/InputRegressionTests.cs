@@ -142,6 +142,79 @@ public static class InputRegressionTests
         hx.Dispose();
         NativeInputExecutor.HoldLeaseMs = saveLease; NativeInputExecutor.HoldMaxMs = saveMax;
 
+        // ---- input_batch ----
+        List<WinInputStruct[]> bc = new List<WinInputStruct[]>();
+        NativeInputExecutor bx = new NativeInputExecutor(null, delegate(WinInputStruct[] b) { bc.Add(b); return (uint)b.Length; }, delegate { return true; });
+
+        // validation: rejected before any SendInput
+        bx.ResumeInput();
+        Check(bx.ExecuteCommand(Cmd("input_batch", "steps", new object[0]), primary, virt).AckStatus != NativeInputExecutor.AckOk && bc.Count == 0, "batch: empty steps rejected");
+        object[] tooMany = new object[25];
+        for (int i = 0; i < 25; i++) tooMany[i] = Cmd("mouse_move", "x", 1, "y", 1);
+        Check(bx.ExecuteCommand(Cmd("input_batch", "steps", tooMany), primary, virt).AckStatus != NativeInputExecutor.AckOk && bc.Count == 0, "batch: >24 steps rejected");
+        Check(bx.ExecuteCommand(Cmd("input_batch", "steps", new object[] { Cmd("input_batch", "steps", new object[] { Cmd("mouse_move", "x", 1, "y", 1) }) }), primary, virt).AckStatus != NativeInputExecutor.AckOk && bc.Count == 0, "batch: nesting rejected");
+        Check(bx.ExecuteCommand(Cmd("input_batch", "steps", new object[] { Cmd("mouse_button", "button", "left", "down", false) }), primary, virt).AckStatus != NativeInputExecutor.AckOk && bc.Count == 0, "batch: mouse_button up without down rejected");
+        Check(bx.ExecuteCommand(Cmd("input_batch", "steps", new object[] { Cmd("mouse_button", "button", "left", "down", true) }), primary, virt).AckStatus != NativeInputExecutor.AckOk && bc.Count == 0, "batch: unpaired mouse_button down rejected");
+        Check(bx.ExecuteCommand(Cmd("input_batch", "steps", new object[] { Cmd("wait", "ms", 501) }), primary, virt).AckStatus != NativeInputExecutor.AckOk && bc.Count == 0, "batch: step wait over 500ms rejected");
+        Check(bx.ExecuteCommand(Cmd("input_batch", "steps", new object[] { Cmd("wait", "ms", 500), Cmd("wait", "ms", 500), Cmd("wait", "ms", 500), Cmd("wait", "ms", 500), Cmd("wait", "ms", 1) }), primary, virt).AckStatus != NativeInputExecutor.AckOk && bc.Count == 0, "batch: total wait over 2000ms rejected");
+        Check(bx.ExecuteCommand(Cmd("input_batch", "steps", new object[] { Cmd("mouse_hold_begin", "x", 1, "y", 1, "button", "left") }), primary, virt).AckStatus != NativeInputExecutor.AckOk && bc.Count == 0, "batch: hold ops rejected inside batch");
+        Check(bx.ExecuteCommand(Cmd("input_batch", "steps", new object[] { Cmd("mouse_click", "x", 1920, "y", 0) }), primary, virt).AckStatus == NativeInputExecutor.AckOutOfBounds && bc.Count == 0, "batch: out-of-bounds step aborts before SendInput");
+
+        // ordered execution: move, wait 0, click -> two SendInput calls in order
+        InputExecutionResult br1 = bx.ExecuteCommand(Cmd("input_batch", "steps", new object[] {
+            Cmd("mouse_move", "x", 30, "y", 30),
+            Cmd("wait", "ms", 0),
+            Cmd("mouse_click", "x", 40, "y", 40, "button", "left", "count", 1, "mods", new object[0])
+        }), primary, virt);
+        Check(br1.AckStatus == NativeInputExecutor.AckOk && bc.Count == 2, "batch: steps run in order (two SendInput calls)");
+        Check(br1.InsertedCount == (ushort)(bc[0].Length + bc[1].Length) && br1.ExpectedCount == br1.InsertedCount, "batch: counts aggregated across steps");
+
+        // timed press-hold-drag via mouse_button: down, moves, up
+        int bn = bc.Count;
+        InputExecutionResult br2 = bx.ExecuteCommand(Cmd("input_batch", "steps", new object[] {
+            Cmd("mouse_button", "button", "left", "down", true, "x", 100, "y", 100),
+            Cmd("wait", "ms", 100),
+            Cmd("mouse_move", "x", 120, "y", 110),
+            Cmd("wait", "ms", 100),
+            Cmd("mouse_move", "x", 140, "y", 120),
+            Cmd("wait", "ms", 100),
+            Cmd("mouse_button", "button", "left", "down", false)
+        }), primary, virt);
+        Check(br2.AckStatus == NativeInputExecutor.AckOk && bc.Count == bn + 4, "batch: timed press-hold-drag runs to completion");
+        bool sawDown = false, sawUp = false;
+        foreach (WinInputStruct e in bc[bn]) if ((e.U.Mi.DwFlags & NativeInputExecutor.MouseLeftDown) != 0) sawDown = true;
+        foreach (WinInputStruct e in bc[bn + 3]) if ((e.U.Mi.DwFlags & NativeInputExecutor.MouseLeftUp) != 0) sawUp = true;
+        Check(sawDown && sawUp, "batch: press-hold-drag sends real down and up events");
+
+        // abort on failing step + force-release of a held button
+        List<WinInputStruct[]> fc = new List<WinInputStruct[]>();
+        int fsend = 0;
+        NativeInputExecutor fx = new NativeInputExecutor(null, delegate(WinInputStruct[] b)
+        {
+            fsend++;
+            fc.Add(b);
+            if (fsend == 2) return 0;   // the move right after the button-down fails
+            return (uint)b.Length;
+        }, delegate { return true; });
+        fx.ResumeInput();
+        InputExecutionResult br3 = fx.ExecuteCommand(Cmd("input_batch", "steps", new object[] {
+            Cmd("mouse_button", "button", "left", "down", true, "x", 50, "y", 50),
+            Cmd("mouse_move", "x", 60, "y", 60),
+            Cmd("mouse_button", "button", "left", "down", false)
+        }), primary, virt);
+        bool forcedUp = false;
+        for (int i = 2; i < fc.Count; i++) foreach (WinInputStruct e in fc[i]) if ((e.U.Mi.DwFlags & NativeInputExecutor.MouseLeftUp) != 0) forcedUp = true;
+        Check(br3.AckStatus != NativeInputExecutor.AckOk, "batch: failing step aborts the batch");
+        Check(forcedUp, "batch: button still held is force-released on abort");
+        fx.Dispose();
+
+        // blocked before session approval
+        List<WinInputStruct[]> dc = new List<WinInputStruct[]>();
+        NativeInputExecutor dx2 = new NativeInputExecutor(null, delegate(WinInputStruct[] b) { dc.Add(b); return (uint)b.Length; }, delegate { return true; });
+        Check(dx2.ExecuteCommand(Cmd("input_batch", "steps", new object[] { Cmd("mouse_move", "x", 1, "y", 1) }), primary, virt).AckStatus != NativeInputExecutor.AckOk && dc.Count == 0, "batch: refused before session approved");
+        dx2.Dispose();
+        bx.Dispose();
+
         Console.WriteLine(failures == 0 ? "ALL INPUT REGRESSION TESTS PASSED" : failures + " FAILURE(S)");
         return failures == 0 ? 0 : 1;
     }
