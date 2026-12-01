@@ -1,0 +1,835 @@
+diff --git a/ci/OverlayShot.cs b/ci/OverlayShot.cs
+new file mode 100644
+index 0000000..c76d3df
+--- /dev/null
++++ b/ci/OverlayShot.cs
+@@ -0,0 +1,56 @@
++// Renders the session overlay with Form.DrawToBitmap (works on a headless runner) and writes PNGs:
++// overlay-raw.png (3x zoom of the pill at full opacity) and overlay-blend.png (the pill alpha-blended at its real
++// 0.6 opacity over a browser-tab-bar-like backdrop, to judge readability and tab coverage at true size).
++using System;
++using System.Drawing;
++using System.Drawing.Imaging;
++using System.Windows.Forms;
++using AlKobri.Host;
++
++public static class OverlayShot
++{
++    [STAThread]
++    public static int Main(string[] args)
++    {
++        string dir = args.Length > 0 ? args[0] : ".";
++        ActiveSessionBannerForm f = new ActiveSessionBannerForm();
++        f.SetAssistantLabel("الكوبري");
++        f.CreateControl();
++        IntPtr h = f.Handle; // force handle creation without showing
++        Bitmap pill = new Bitmap(f.Width, f.Height);
++        f.DrawToBitmap(pill, new Rectangle(0, 0, f.Width, f.Height));
++        Bitmap big = new Bitmap(pill.Width * 3, pill.Height * 3);
++        using (Graphics g = Graphics.FromImage(big)) { g.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.NearestNeighbor; g.DrawImage(pill, 0, 0, big.Width, big.Height); }
++        big.Save(System.IO.Path.Combine(dir, "overlay-raw.png"), ImageFormat.Png);
++
++        // Mock 1280x400 desktop: browser tab bar on top, page body below, taskbar line at the bottom; pill at the real
++        // bottom-right position (8px margin) with real opacity.
++        int W = 1280, H = 400;
++        Bitmap desk = new Bitmap(W, H);
++        using (Graphics g = Graphics.FromImage(desk))
++        {
++            g.Clear(Color.White);
++            g.FillRectangle(new SolidBrush(Color.FromArgb(222, 225, 230)), 0, 0, W, 40);
++            for (int i = 0; i < 4; i++)
++            {
++                g.FillRectangle(new SolidBrush(i == 0 ? Color.White : Color.FromArgb(235, 237, 240)), 8 + i * 190, 6, 184, 34);
++                g.DrawString("Tab " + (i + 1) + "  x", new Font("Segoe UI", 9f), Brushes.Black, 20 + i * 190, 14);
++            }
++            g.FillRectangle(new SolidBrush(Color.FromArgb(245, 246, 248)), 0, 40, W, H - 40 - 40);
++            g.DrawString("page content, text, buttons, and a form field under the pill", new Font("Segoe UI", 11f), Brushes.Black, 20, 60);
++            g.DrawString("[ a button near the bottom-right corner ]", new Font("Segoe UI", 11f), Brushes.Black, W - 330, H - 100);
++            g.FillRectangle(new SolidBrush(Color.FromArgb(30, 30, 40)), 0, H - 40, W, 40);
++        }
++        float a = (float)f.Opacity;
++        int px = W - pill.Width - 8, py = H - 40 - pill.Height - 8;
++        for (int y = 0; y < pill.Height; y++)
++            for (int x = 0; x < pill.Width; x++)
++            {
++                Color s = pill.GetPixel(x, y), d = desk.GetPixel(px + x, py + y);
++                desk.SetPixel(px + x, py + y, Color.FromArgb((int)(s.R * a + d.R * (1 - a)), (int)(s.G * a + d.G * (1 - a)), (int)(s.B * a + d.B * (1 - a))));
++            }
++        desk.Save(System.IO.Path.Combine(dir, "overlay-blend.png"), ImageFormat.Png);
++        Console.WriteLine("opacity=" + f.Opacity + " size=" + f.Width + "x" + f.Height + " TopMost=" + f.TopMost);
++        return 0;
++    }
++}
+diff --git a/host-win/src/BgFsEngine.cs b/host-win/src/BgFsEngine.cs
+index dd44919..94225bc 100644
+--- a/host-win/src/BgFsEngine.cs
++++ b/host-win/src/BgFsEngine.cs
+@@ -34,6 +34,11 @@ namespace AlKobri.Host
+         // The engine never overwrites and never deletes backups.
+         readonly string _root;
+         readonly string _ctrl;
++        // Per-folder staging (whole-device mode): the upload temp file lives in the TARGET's own folder, so it is always
++        // on the same volume (atomic Replace/Move), needs no write access beyond what the edit itself needs, and never
++        // needs a control folder at a drive root. The log goes to a per-user folder. Normal folder roots keep the
++        // original root-level control folder.
++        readonly bool _perFolderStaging;
+         readonly BgFsHooks _hooks;
+         readonly Func<DateTime> _now;
+         Upload _upload;
+@@ -47,9 +52,14 @@ namespace AlKobri.Host
+         }
+ 
+         public BgFsEngine(string rootDir, bool writesEnabled, BgFsHooks hooks, Func<DateTime> now)
++            : this(rootDir, writesEnabled, hooks, now, null) { }
++
++        // perUserCtrlDir != null selects per-folder staging; the log goes to that per-user directory.
++        public BgFsEngine(string rootDir, bool writesEnabled, BgFsHooks hooks, Func<DateTime> now, string perUserCtrlDir)
+         {
+             _root = BgPathJail.FullRoot(rootDir);
+-            _ctrl = Path.Combine(_root, BgPathJail.CtrlDir);
++            _perFolderStaging = perUserCtrlDir != null;
++            _ctrl = _perFolderStaging ? perUserCtrlDir : Path.Combine(_root, BgPathJail.CtrlDir);
+             _hooks = hooks == null ? new BgFsHooks() : hooks;
+             _now = now == null ? (Func<DateTime>)delegate { return DateTime.UtcNow; } : now;
+             WritesEnabled = writesEnabled;
+@@ -67,8 +77,15 @@ namespace AlKobri.Host
+                     if (!string.Equals(fmt, "NTFS", StringComparison.OrdinalIgnoreCase))
+                         throw new BgJailException("root must be on NTFS for safe replace semantics");
+                 }
+-                Directory.CreateDirectory(Path.Combine(_ctrl, "staging"));
+-                CleanStaging();
++                if (_perFolderStaging)
++                {
++                    try { Directory.CreateDirectory(_ctrl); } catch (Exception) { } // log only; failure never blocks edits
++                }
++                else
++                {
++                    Directory.CreateDirectory(Path.Combine(_ctrl, "staging"));
++                    CleanStaging();
++                }
+             }
+         }
+ 
+@@ -179,6 +196,7 @@ namespace AlKobri.Host
+             {
+                 string n = Path.GetFileName(p);
+                 if (abs == _root && string.Equals(n, BgPathJail.CtrlDir, BgPathJail.PathCmp)) continue;
++                if (n.StartsWith(BgPathJail.TempPrefix, BgPathJail.PathCmp)) continue; // in-flight upload temp files are never listed
+                 names.Add(n);
+             }
+             names.Sort(StringComparer.Ordinal);
+@@ -300,8 +318,17 @@ namespace AlKobri.Host
+                 try { if (Sha256Hex(ReadAllShared(cur)) != baseHash) throw new BgOpException(BgStatus.Conflict, "file changed since it was read"); }
+                 catch (IOException) { throw new BgOpException(BgStatus.Conflict, "file is locked by another program, nothing written"); }
+             }
+-            string part = Path.Combine(Path.Combine(_ctrl, "staging"), uploadId + ".part");
++            string part;
++            if (_perFolderStaging)
++            {
++                string dir = Path.GetDirectoryName(abs);
++                Directory.CreateDirectory(dir);
++                Target(rel); // re-verify containment after creating directories
++                part = Path.Combine(dir, BgPathJail.TempPrefix + uploadId + ".part");
++            }
++            else part = Path.Combine(Path.Combine(_ctrl, "staging"), uploadId + ".part");
+             using (FileStream fs = new FileStream(part, FileMode.CreateNew, FileAccess.Write, FileShare.None)) { }
++            if (_perFolderStaging) { try { File.SetAttributes(part, FileAttributes.Hidden); } catch (Exception) { } }
+             Upload u = new Upload();
+             u.Id = uploadId; u.Rel = rel; u.Abs = abs; u.Mode = mode; u.Total = (int)total; u.Size = size; u.FinalHash = finalHash; u.BaseHash = baseHash; u.Part = part;
+             u.BaseChanged = baseChanged;
+@@ -327,6 +354,7 @@ namespace AlKobri.Host
+ 
+         BgObject Commit(Upload u)
+         {
++            if (_perFolderStaging) { try { File.SetAttributes(u.Part, FileAttributes.Normal); } catch (Exception) { } } // the final file must not be hidden
+             if (u.Mode == "output")
+             {
+                 // Copy-on-write: pick the first free derived sibling name, create-never-overwrite each attempt.
+diff --git a/host-win/src/BgFsRouter.cs b/host-win/src/BgFsRouter.cs
+new file mode 100644
+index 0000000..59e8a65
+--- /dev/null
++++ b/host-win/src/BgFsRouter.cs
+@@ -0,0 +1,175 @@
++// Multi-root router for background file mode. The user explicitly approves each project root in the host UI.
++// Every root keeps its own BgFsEngine (own jail, reparse/escape checks, NTFS/fixed-drive rule, same-folder backups).
++// Wire paths are "<label>/<relative path>"; the router only strips the label and forwards. It never opens files itself.
++using System;
++using System.Collections.Generic;
++using System.IO;
++
++namespace AlKobri.Host
++{
++    public class BgFsRouter
++    {
++        readonly object _lock = new object();
++        readonly List<string> _labels = new List<string>();
++        readonly Dictionary<string, BgFsEngine> _engines = new Dictionary<string, BgFsEngine>(StringComparer.OrdinalIgnoreCase);
++        readonly Dictionary<string, string> _roots = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
++
++        public int Count { get { lock (_lock) return _labels.Count; } }
++
++        public string[] Describe()
++        {
++            lock (_lock)
++            {
++                List<string> o = new List<string>();
++                foreach (string l in _labels) o.Add(l + " = " + _roots[l]);
++                return o.ToArray();
++            }
++        }
++
++        // Throws BgJailException (or engine ctor errors) when the root is refused. Returns the label.
++        public string AddRoot(string dir, bool writes, bool allowInPlaceEdit)
++        {
++            string full = BgPathJail.FullRoot(dir);
++            string pr = Path.GetPathRoot(full);
++            if (string.Equals(full.TrimEnd('\\', '/'), (pr ?? "").TrimEnd('\\', '/'), StringComparison.OrdinalIgnoreCase))
++                throw new BgJailException("a whole drive cannot be a project folder");
++            lock (_lock)
++            {
++                foreach (string l in _labels)
++                {
++                    string r = _roots[l];
++                    if (Inside(full, r) || Inside(r, full))
++                        throw new BgJailException("folder overlaps an already approved folder: " + r);
++                }
++                BgFsEngine eng = new BgFsEngine(full, writes, null, null);
++                eng.AllowInPlaceEdit = allowInPlaceEdit;
++                string baseLabel = Path.GetFileName(full.TrimEnd('\\', '/'));
++                if (string.IsNullOrEmpty(baseLabel) || baseLabel.IndexOfAny(new char[] { '/', '\\', ':' }) >= 0) baseLabel = "root";
++                string label = baseLabel; int n = 2;
++                while (_engines.ContainsKey(label)) { label = baseLabel + "-" + n; n++; }
++                _labels.Add(label); _engines[label] = eng; _roots[label] = full;
++                return label;
++            }
++        }
++
++        // Whole-device mode: one jailed engine per local fixed drive, labelled by drive letter ("C", "D", ...).
++        // Only the host UI calls this, after an explicit confirmation. Removable, network and optical drives are skipped.
++        // Each drive keeps the full jail (no links/junctions/mount points, no .., no ADS/8.3/device names), same-folder
++        // backups, and OS permissions (no elevation). If a drive's control folder cannot be created the drive is
++        // mounted read-only instead of failing the whole mode.
++        public string[] AddAllFixedDrives(bool writes, bool allowInPlaceEdit, out string[] notes)
++        {
++            List<string> added = new List<string>(); List<string> nts = new List<string>();
++            lock (_lock)
++            {
++                _labels.Clear(); _engines.Clear(); _roots.Clear();
++                foreach (DriveInfo d in DriveInfo.GetDrives())
++                {
++                    string label = d.Name.Substring(0, 1).ToUpperInvariant();
++                    try
++                    {
++                        if (d.DriveType != DriveType.Fixed || !d.IsReady) continue;
++                        BgFsEngine eng;
++                        bool w = writes;
++                        try { eng = new BgFsEngine(d.RootDirectory.FullName, w, null, null, PerUserCtrlDir()); }
++                        catch (Exception ex)
++                        {
++                            if (!w) throw;
++                            nts.Add(label + ": read-only (" + ex.Message + ")");
++                            w = false;
++                            eng = new BgFsEngine(d.RootDirectory.FullName, false, null, null, PerUserCtrlDir());
++                        }
++                        eng.AllowInPlaceEdit = allowInPlaceEdit && w;
++                        _labels.Add(label); _engines[label] = eng; _roots[label] = d.RootDirectory.FullName;
++                        added.Add(label);
++                    }
++                    catch (Exception ex) { nts.Add(label + ": skipped (" + ex.Message + ")"); }
++                }
++            }
++            notes = nts.ToArray();
++            return added.ToArray();
++        }
++
++        // Per-user control directory for whole-device mode (logs only). Staging uses the target's own folder.
++        static string PerUserCtrlDir()
++        {
++            string b = Environment.GetEnvironmentVariable("LOCALAPPDATA");
++            if (string.IsNullOrEmpty(b)) b = Path.GetTempPath();
++            return Path.Combine(Path.Combine(b, "AlKobri"), "bg");
++        }
++
++        public bool RemoveRoot(string label)
++        {
++            lock (_lock)
++            {
++                if (!_engines.ContainsKey(label)) return false;
++                _engines.Remove(label); _roots.Remove(label); _labels.Remove(label);
++                return true;
++            }
++        }
++
++        static bool Inside(string child, string parent)
++        {
++            char sep = Path.DirectorySeparatorChar;
++            string p = parent.TrimEnd('\\', '/') + sep;
++            string c = child.TrimEnd('\\', '/') + sep;
++            return c.StartsWith(p, BgPathJail.PathCmp);
++        }
++
++        static byte[] Err(uint id, byte status, string msg)
++        {
++            return BgFrames.EncodeResult(id, status, new BgObject().Set("error", msg), null);
++        }
++
++        // Never throws. Returns a FS_RESULT frame.
++        public byte[] HandleFrame(byte[] bytes)
++        {
++            BgFrame f;
++            try { f = BgFrames.Decode(bytes); }
++            catch (BgFrameException e) { return Err(0, BgStatus.BadFrame, e.Message); }
++            if (f.Type != BgFrames.MsgFsRequest) return Err(f.ReqId, BgStatus.BadFrame, "not a request");
++            try
++            {
++                string path = f.Meta.GetString("path");
++                if (path == null) path = "";
++                path = path.Replace('\\', '/');
++                string label, rest;
++                int slash = path.IndexOf('/');
++                if (slash < 0) { label = path; rest = ""; } else { label = path.Substring(0, slash); rest = path.Substring(slash + 1); }
++
++                BgFsEngine eng = null;
++                lock (_lock)
++                {
++                    if (label.Length > 0) _engines.TryGetValue(label, out eng);
++                    if (label.Length == 0 || (eng == null && rest.Length == 0 && f.Code == BgOp.List))
++                    {
++                        if (f.Code != BgOp.List) return Err(f.ReqId, BgStatus.BadPath, "path must start with an approved folder name");
++                        List<object> entries = new List<object>();
++                        foreach (string l in _labels) entries.Add(new BgObject().Set("name", l).Set("type", "dir").Set("size", 0L));
++                        return BgFrames.EncodeResult(f.ReqId, BgStatus.Ok, new BgObject().Set("entries", entries).Set("truncated", false), null);
++                    }
++                }
++                if (eng == null) return Err(f.ReqId, BgStatus.BadPath, "unknown folder name (not approved)");
++
++                BgObject m = new BgObject();
++                for (int i = 0; i < f.Meta.Items.Count; i++)
++                    m.Set(f.Meta.Items[i].Key, f.Meta.Items[i].Key == "path" ? (object)rest : f.Meta.Items[i].Value);
++                byte[] res = eng.HandleFrame(BgFrames.EncodeRequest(f.ReqId, f.Code, m, f.Payload));
++
++                // Re-prefix any path the engine reports (derived output copies) so the caller keeps one namespace.
++                BgFrame r;
++                try { r = BgFrames.Decode(res); } catch (BgFrameException) { return res; }
++                string rp = r.Meta.GetString("path");
++                if (rp == null) return res;
++                BgObject rm = new BgObject();
++                for (int i = 0; i < r.Meta.Items.Count; i++)
++                    rm.Set(r.Meta.Items[i].Key, r.Meta.Items[i].Key == "path" ? (object)(label + "/" + rp) : r.Meta.Items[i].Value);
++                return BgFrames.EncodeResult(r.ReqId, r.Code, rm, r.Payload);
++            }
++            catch (Exception)
++            {
++                return Err(f.ReqId, BgStatus.IoError, "router error");
++            }
++        }
++    }
++}
+diff --git a/host-win/src/BgPathJail.cs b/host-win/src/BgPathJail.cs
+index 43049ca..5803986 100644
+--- a/host-win/src/BgPathJail.cs
++++ b/host-win/src/BgPathJail.cs
+@@ -12,6 +12,7 @@ namespace AlKobri.Host
+     public static class BgPathJail
+     {
+         public const string CtrlDir = ".alkobri";
++        public const string TempPrefix = ".alkobri-";   // per-folder in-flight upload temp files (whole-device mode)
+         public const int MaxPathChars = 240;
+         static readonly string[] Reserved = new string[] { "CON", "PRN", "AUX", "NUL", "CLOCK$",
+             "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+@@ -50,6 +51,7 @@ namespace AlKobri.Host
+                 baseName = baseName.ToUpperInvariant();
+                 for (int r = 0; r < Reserved.Length; r++) if (Reserved[r] == baseName) throw new BgJailException("reserved device name");
+                 if (string.Equals(s, CtrlDir, StringComparison.OrdinalIgnoreCase)) throw new BgJailException("control folder is not addressable");
++                if (s.StartsWith(TempPrefix, StringComparison.OrdinalIgnoreCase)) throw new BgJailException("control file is not addressable");
+                 int tilde = s.IndexOf('~');
+                 if (tilde >= 0 && tilde + 1 < s.Length && s[tilde + 1] >= '0' && s[tilde + 1] <= '9') throw new BgJailException("8.3 short name pattern");
+             }
+@@ -60,6 +62,8 @@ namespace AlKobri.Host
+         {
+             string full = Path.GetFullPath(rootDir).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+             if (full.Length == 0) full = Path.DirectorySeparatorChar.ToString();
++            // "C:" alone means "current dir on C:"; a drive root must keep its trailing separator.
++            if (full.Length == 2 && full[1] == ':') full = full + Path.DirectorySeparatorChar;
+             DirectoryInfo di = new DirectoryInfo(full);
+             if (!di.Exists) throw new BgJailException("root is not a directory");
+             if ((di.Attributes & FileAttributes.ReparsePoint) != 0) throw new BgJailException("root is a link");
+@@ -97,7 +101,8 @@ namespace AlKobri.Host
+         public static bool Inside(string root, string p)
+         {
+             if (string.Equals(p, root, PathCmp)) return true;
+-            return p.StartsWith(root + Path.DirectorySeparatorChar, PathCmp);
++            string pre = root.Length > 0 && root[root.Length - 1] == Path.DirectorySeparatorChar ? root : root + Path.DirectorySeparatorChar;
++            return p.StartsWith(pre, PathCmp);
+         }
+ 
+         public static string ResolveInRoot(string rootFull, string rel)
+diff --git a/host-win/src/HostGuiForms.cs b/host-win/src/HostGuiForms.cs
+index 1dc72dd..b6b0937 100644
+--- a/host-win/src/HostGuiForms.cs
++++ b/host-win/src/HostGuiForms.cs
+@@ -24,28 +24,32 @@ namespace AlKobri.Host
+             RightToLeftLayout = true;
+             BackColor = Color.FromArgb(127, 29, 29);
+             ForeColor = Color.White;
+-            Size = new Size(520, 42);
++            // Small and translucent, parked at the bottom-right of the working area so it never covers
++            // browser tabs or title bars. Still always on top, red, and always shows the Stop button;
++            // it turns fully opaque while the mouse is over it.
++            Size = new Size(250, 26);
++            Opacity = 0.6;
+ 
+             Rectangle workArea = Screen.PrimaryScreen.WorkingArea;
+-            Location = new Point(workArea.Left + (workArea.Width - Width) / 2, workArea.Top + 4);
++            Location = new Point(workArea.Right - Width - 8, workArea.Bottom - Height - 8);
+ 
+             _lblStatus = new Label
+             {
+                 AutoSize = false,
+                 TextAlign = ContentAlignment.MiddleRight,
+-                Font = new Font("Segoe UI", 9.5f, FontStyle.Bold),
+-                Bounds = new Rectangle(145, 5, 360, 32),
++                Font = new Font("Segoe UI", 8f, FontStyle.Bold),
++                Bounds = new Rectangle(70, 2, 175, 22),
+                 Text = "جلسة تحكم نشطة"
+             };
+ 
+             _btnStop = new Button
+             {
+-                Text = "إيقاف فوري (قطع التحكم)",
++                Text = "إيقاف",
+                 BackColor = Color.FromArgb(239, 68, 68),
+                 ForeColor = Color.White,
+                 FlatStyle = FlatStyle.Flat,
+-                Font = new Font("Segoe UI", 9f, FontStyle.Bold),
+-                Bounds = new Rectangle(10, 6, 130, 30)
++                Font = new Font("Segoe UI", 8f, FontStyle.Bold),
++                Bounds = new Rectangle(4, 2, 62, 22)
+             };
+             _btnStop.FlatAppearance.BorderSize = 0;
+             _btnStop.Click += delegate
+@@ -53,6 +57,10 @@ namespace AlKobri.Host
+                 EventHandler h = StopClicked;
+                 if (h != null) h(this, EventArgs.Empty);
+             };
++            MouseEnter += delegate { Opacity = 1.0; };
++            MouseLeave += delegate { if (!ClientRectangle.Contains(PointToClient(Cursor.Position))) Opacity = 0.6; };
++            _lblStatus.MouseEnter += delegate { Opacity = 1.0; };
++            _btnStop.MouseEnter += delegate { Opacity = 1.0; };
+ 
+             Controls.Add(_lblStatus);
+             Controls.Add(_btnStop);
+@@ -60,7 +68,7 @@ namespace AlKobri.Host
+ 
+         public void SetAssistantLabel(string assistantLabel)
+         {
+-            _lblStatus.Text = string.Format("متصل الآن: {0} — تحكم نشط", assistantLabel);
++            _lblStatus.Text = string.Format("متصل: {0}", assistantLabel);
+         }
+     }
+ 
+diff --git a/host-win/src/MainWindowAndEntry.cs b/host-win/src/MainWindowAndEntry.cs
+index 1652455..718c9f2 100644
+--- a/host-win/src/MainWindowAndEntry.cs
++++ b/host-win/src/MainWindowAndEntry.cs
+@@ -35,8 +35,8 @@ namespace AlKobri.Host
+         // enabling it is a separate explicit step: session approved AND the user picks the allowed folder
+         // AND chooses read-only or writes-enabled. Example:
+         //   _bgFsEngine = new BgFsEngine(allowedRoot, false, null, null); // read-only MVP
+-        private volatile BgFsEngine _bgFsEngine;
+-        private TextBox _txtBgFolder;
++        private volatile BgFsRouter _bgRouter; // null = background mode off; roots are added one by one by the user
++        private ListBox _lstBgRoots;
+         private ComboBox _cmbBgMode;
+         private Label _lblBgStatus;
+         private bool _listening;
+@@ -56,7 +56,7 @@ namespace AlKobri.Host
+             _inputExecutor = new NativeInputExecutor(null, null, null);
+ 
+             Text = "الكوبري (Al-Kobri) — مضيف مشاركة الشاشة والتحكم بيدك";
+-            Size = new Size(640, 700);
++            Size = new Size(640, 740);
+             FormBorderStyle = FormBorderStyle.FixedSingle;
+             MaximizeBox = false;
+             StartPosition = FormStartPosition.CenterScreen;
+@@ -158,16 +158,17 @@ namespace AlKobri.Host
+                 TextAlign = ContentAlignment.MiddleCenter,
+                 Text = "وضع الملفات في الخلفية: متوقف"
+             };
+-            Button btnBgPick = MakeButton("اختيار مجلد", new Rectangle(20, 584, 115, 29), Color.FromArgb(51, 65, 85));
+-            btnBgPick.Click += delegate { PickBackgroundFolder(); };
+-            _txtBgFolder = new TextBox
++            Button btnBgPick = MakeButton("إضافة مجلد", new Rectangle(20, 584, 115, 29), Color.FromArgb(14, 165, 233));
++            btnBgPick.ForeColor = Color.Black;
++            btnBgPick.Click += delegate { AddBackgroundRoot(); };
++            _lstBgRoots = new ListBox
+             {
+-                Bounds = new Rectangle(140, 584, 300, 28),
+-                ReadOnly = true,
++                Bounds = new Rectangle(140, 584, 300, 64),
+                 BackColor = Color.FromArgb(30, 41, 59),
+                 ForeColor = Color.White,
+                 BorderStyle = BorderStyle.FixedSingle,
+-                RightToLeft = RightToLeft.No
++                RightToLeft = RightToLeft.No,
++                IntegralHeight = false
+             };
+             _cmbBgMode = new ComboBox
+             {
+@@ -179,10 +180,11 @@ namespace AlKobri.Host
+             _cmbBgMode.Items.Add("قراءة فقط");
+             _cmbBgMode.Items.Add("قراءة + كتابة");
+             _cmbBgMode.SelectedIndex = 0;
+-            Button _btnBgEnable = MakeButton("تفعيل وضع الملفات", new Rectangle(320, 618, 285, 30), Color.FromArgb(14, 165, 233));
+-            _btnBgEnable.ForeColor = Color.Black;
+-            _btnBgEnable.Click += delegate { EnableBackgroundMode(); };
+-            Button _btnBgStop = MakeButton("إيقاف الوضع", new Rectangle(20, 618, 290, 30), Color.FromArgb(185, 28, 28));
++            Button _btnBgRemove = MakeButton("إزالة المحدد", new Rectangle(20, 618, 115, 30), Color.FromArgb(51, 65, 85));
++            _btnBgRemove.Click += delegate { RemoveSelectedBackgroundRoot(); };
++            Button _btnBgAll = MakeButton("تفعيل كل الجهاز (كل الأقراص)", new Rectangle(320, 654, 285, 30), Color.FromArgb(180, 83, 9));
++            _btnBgAll.Click += delegate { EnableWholeDeviceMode(); };
++            Button _btnBgStop = MakeButton("إيقاف وضع الملفات", new Rectangle(20, 654, 290, 30), Color.FromArgb(185, 28, 28));
+             _btnBgStop.Click += delegate { DisableBackgroundMode(); };
+ 
+             _txtLog = new TextBox
+@@ -201,7 +203,7 @@ namespace AlKobri.Host
+                 _lblSessionBanner, lblRelay, _txtRelayUrl, lblToken, _txtRelayToken, lblRoom, _txtRoomId, btnCopyRoom,
+                 _btnToggleListen, _btnStopSession, lblPair, _txtPairCode, btnGenPair, btnCopyPair,
+                 lblPairedList, _lstPaired, btnRevoke, _txtLog,
+-                _lblBgStatus, btnBgPick, _txtBgFolder, _cmbBgMode, _btnBgEnable, _btnBgStop
++                _lblBgStatus, btnBgPick, _lstBgRoots, _cmbBgMode, _btnBgRemove, _btnBgAll, _btnBgStop
+             });
+ 
+             _frameTimer = new System.Windows.Forms.Timer { Interval = 85 };
+@@ -454,7 +456,7 @@ namespace AlKobri.Host
+                     // always answers with a 0x21 result frame. A null engine means the mode is off, so the
+                     // request is refused with DISABLED instead of touching the disk.
+                     byte[] fsResult;
+-                    BgFsEngine eng = _bgFsEngine;
++                    BgFsRouter eng = _bgRouter;
+                     if (eng == null)
+                         fsResult = BgFrames.EncodeResult(0, BgStatus.Disabled, new BgObject().Set("error", "background file mode is not enabled"), null);
+                     else
+@@ -582,57 +584,105 @@ namespace AlKobri.Host
+             _txtLog.AppendText(stamped);
+         }
+ 
+-        private void PickBackgroundFolder()
++        // Each folder is its own explicit approval: pick it, confirm it, and it gets its own jailed engine
++        // (own reparse/escape checks, fixed-NTFS rule, same-folder backups). Whole drives and overlapping
++        // folders are refused. The mode chosen in the combo box applies to the folder being added.
++        private void AddBackgroundRoot()
+         {
++            string folder = null;
+             using (FolderBrowserDialog dlg = new FolderBrowserDialog())
+             {
+-                dlg.Description = "اختر المجلد الوحيد المسموح لوضع الملفات في الخلفية";
++                dlg.Description = "اختر مجلد مشروع واحد تسمح به لوضع الملفات في الخلفية";
+                 dlg.ShowNewFolderButton = false;
+-                if (dlg.ShowDialog(this) == DialogResult.OK)
+-                    _txtBgFolder.Text = dlg.SelectedPath;
++                if (dlg.ShowDialog(this) != DialogResult.OK) return;
++                folder = dlg.SelectedPath;
+             }
+-        }
+-
+-        private void EnableBackgroundMode()
+-        {
+-            string folder = _txtBgFolder.Text;
+             if (string.IsNullOrEmpty(folder) || !System.IO.Directory.Exists(folder))
+             {
+-                AppendLog("وضع الملفات: اختر مجلدًا موجودًا أولًا.");
++                AppendLog("وضع الملفات: اختر مجلدًا موجودًا.");
+                 return;
+             }
+             bool writes = _cmbBgMode.SelectedIndex == 1;
+             string modeText = writes ? "قراءة + كتابة" : "قراءة فقط";
+             DialogResult confirm = MessageBox.Show(this,
+-                "تفعيل وضع الملفات في الخلفية؟\n\nالمجلد: " + folder + "\nالوضع: " + modeText +
+-                "\n\nملفات هذا المجلد فقط، بدون تشغيل برامج. التعديل في مكانه يبقى مغلقًا حتى تكتمل اختبارات ويندوز.",
+-                "تأكيد وضع الملفات", MessageBoxButtons.YesNo, MessageBoxIcon.Warning);
++                "إضافة هذا المجلد لوضع الملفات في الخلفية؟\n\nالمجلد: " + folder + "\nالوضع: " + modeText +
++                "\n\nملفات هذا المجلد فقط وما تحته، بدون تشغيل برامج. أي مجلد آخر مرتبط بالمشروع لازم تضيفه بنفسك بشكل منفصل. قبل أي تعديل بتتحفظ نسخة احتياطية في نفس المجلد.",
++                "تأكيد إضافة مجلد", MessageBoxButtons.YesNo, MessageBoxIcon.Warning);
+             if (confirm != DialogResult.Yes) return;
+             try
+             {
+-                BgFsEngine eng = new BgFsEngine(folder, writes, null, null);
+-                // In-place edit enabled: the full Windows boundary suite passed on CI (run 46544896951,
+-                // Dec 1 2026): locked-file Conflict, File.Replace shape, junction/symlink refusal, case and
+-                // 8.3 handling all verified. Every edit still makes a same-folder .bg-backup first, and the
+-                // engine still accepts only fixed NTFS roots. This whole section runs only after the user
+-                // picks the folder and confirms enabling background mode.
+-                eng.AllowInPlaceEdit = true;
+-                _bgFsEngine = eng;
+-                _lblBgStatus.Text = "وضع الملفات في الخلفية: " + modeText + " — " + folder;
+-                AppendLog("تم تفعيل وضع الملفات في الخلفية (" + modeText + "): " + folder);
++                BgFsRouter router = _bgRouter;
++                if (router == null) router = new BgFsRouter();
++                // In-place edit stays enabled (Windows boundary suite passed on CI run 46544896951), only for
++                // roots the user adds here; each edit still makes a same-folder backup first.
++                string label = router.AddRoot(folder, writes, true);
++                _bgRouter = router;
++                RefreshBackgroundRootsUi();
++                AppendLog("تمت إضافة المجلد (" + modeText + "): " + folder + " باسم: " + label);
+             }
+             catch (Exception ex)
+             {
+-                _bgFsEngine = null;
+-                AppendLog("رفض تفعيل وضع الملفات: " + ex.Message);
++                AppendLog("رفض إضافة المجلد: " + ex.Message);
+             }
+         }
+ 
++        // Whole-device mode, chosen by the user: every local fixed drive becomes reachable, each through its own
++        // jailed engine. Visible state, explicit confirmation each time it is turned on, off by default and after
++        // restart, no elevation: Windows permissions still apply. Edits still make a same-folder backup first.
++        private void EnableWholeDeviceMode()
++        {
++            bool writes = _cmbBgMode.SelectedIndex == 1;
++            string modeText = writes ? "قراءة + كتابة" : "قراءة فقط";
++            DialogResult confirm = MessageBox.Show(this,
++                "تفعيل وضع الملفات في الخلفية على كل الجهاز؟\n\nالوضع: " + modeText +
++                "\n\nالمساعد يقدر يوصل لأي ملف في الأقراص الثابتة اللي حسابك ويندوز يسمحله بيها، من غير ما تختار مجلد. بدون تشغيل برامج. قبل أي تعديل بتتحفظ نسخة احتياطية في نفس المجلد، ولا بيتمسح أي ملف تلقائيًا. بيفضل شغال لحد ما تضغط إيقاف أو تقفل البرنامج.",
++                "تأكيد وضع كل الجهاز", MessageBoxButtons.YesNo, MessageBoxIcon.Warning);
++            if (confirm != DialogResult.Yes) return;
++            try
++            {
++                BgFsRouter router = new BgFsRouter();
++                string[] notes;
++                string[] drives = router.AddAllFixedDrives(writes, true, out notes);
++                if (drives.Length == 0) { AppendLog("وضع كل الجهاز: مفيش أقراص ثابتة جاهزة."); return; }
++                _bgRouter = router;
++                RefreshBackgroundRootsUi();
++                _lblBgStatus.Text = "وضع الملفات في الخلفية: كل الجهاز (" + modeText + ") — الأقراص: " + string.Join(" ", drives);
++                AppendLog("تم تفعيل وضع كل الجهاز (" + modeText + "): " + string.Join(", ", drives));
++                foreach (string n in notes) AppendLog("وضع كل الجهاز: " + n);
++            }
++            catch (Exception ex)
++            {
++                AppendLog("رفض وضع كل الجهاز: " + ex.Message);
++            }
++        }
++
++        private void RemoveSelectedBackgroundRoot()
++        {
++            BgFsRouter router = _bgRouter;
++            if (router == null || _lstBgRoots.SelectedItem == null) return;
++            string item = _lstBgRoots.SelectedItem.ToString();
++            int i = item.IndexOf(" = ");
++            string label = i > 0 ? item.Substring(0, i) : item;
++            router.RemoveRoot(label);
++            if (router.Count == 0) _bgRouter = null;
++            RefreshBackgroundRootsUi();
++            AppendLog("تمت إزالة المجلد: " + label);
++        }
++
++        private void RefreshBackgroundRootsUi()
++        {
++            _lstBgRoots.Items.Clear();
++            BgFsRouter router = _bgRouter;
++            if (router == null) { _lblBgStatus.Text = "وضع الملفات في الخلفية: متوقف"; return; }
++            foreach (string d in router.Describe()) _lstBgRoots.Items.Add(d);
++            _lblBgStatus.Text = "وضع الملفات في الخلفية: شغّال على " + router.Count + " مجلد";
++        }
++
+         private void DisableBackgroundMode()
+         {
+-            _bgFsEngine = null; // any in-flight upload is abandoned; staging is cleaned on next enable
+-            _lblBgStatus.Text = "وضع الملفات في الخلفية: متوقف";
+-            AppendLog("تم إيقاف وضع الملفات في الخلفية.");
++            _bgRouter = null; // any in-flight upload is abandoned; staging is cleaned on next add
++            RefreshBackgroundRootsUi();
++            AppendLog("تم إيقاف وضع الملفات في الخلفية لكل المجلدات.");
+         }
+ 
+         private static Button MakeButton(string text, Rectangle bounds, Color back)
+diff --git a/host-win/tests/BgFsRouterTests.cs b/host-win/tests/BgFsRouterTests.cs
+new file mode 100644
+index 0000000..e72a1e6
+--- /dev/null
++++ b/host-win/tests/BgFsRouterTests.cs
+@@ -0,0 +1,182 @@
++// Tests for BgFsRouter (multi-root / whole-device routing). C# 5, console Main.
++using System;
++using System.IO;
++using System.Security.Cryptography;
++using System.Text;
++using AlKobri.Host;
++
++public static class BgFsRouterTests
++{
++    static int failures = 0;
++    static void Check(bool ok, string name) { Console.WriteLine((ok ? "PASS " : "FAIL ") + name); if (!ok) failures++; }
++    static uint rid = 1;
++    static byte[] Str(string s) { return new UTF8Encoding(false).GetBytes(s); }
++    static string Sha(string s)
++    {
++        using (SHA256 h = SHA256.Create())
++        {
++            byte[] d = h.ComputeHash(Str(s));
++            StringBuilder sb = new StringBuilder();
++            for (int i = 0; i < d.Length; i++) sb.Append(d[i].ToString("x2"));
++            return sb.ToString();
++        }
++    }
++    static BgFrame Call(BgFsRouter r, byte op, BgObject meta, byte[] payload)
++    {
++        return BgFrames.Decode(r.HandleFrame(BgFrames.EncodeRequest(rid++, op, meta, payload)));
++    }
++    static BgFrame Put(BgFsRouter r, string path, string content, string mode, string baseHash)
++    {
++        byte[] data = Str(content);
++        BgObject m = new BgObject().Set("path", path).Set("mode", mode).Set("uploadId", "rt_" + Guid.NewGuid().ToString("N").Substring(0, 12))
++            .Set("seq", 0L).Set("total", 1L).Set("size", (long)data.Length).Set("sha256", Sha(content));
++        if (baseHash != null) m.Set("baseSha256", baseHash);
++        return Call(r, BgOp.Put, m, data);
++    }
++    static string Tmp()
++    {
++        string b = Path.Combine(Path.GetTempPath(), "kobri-router-" + Guid.NewGuid().ToString("N"));
++        Directory.CreateDirectory(b);
++        return b;
++    }
++
++    // Runs as a NON-admin Windows user in CI: whole-device mode must edit inside a folder that user owns with no
++    // control folder at any drive root, keep the same-folder backup, and be denied in protected locations.
++    static int StdUser(string dir)
++    {
++        string f = Path.Combine(dir, "std.txt");
++        File.WriteAllText(f, "s1", new UTF8Encoding(false));
++        BgFsRouter w = new BgFsRouter();
++        string[] notes;
++        string[] drives = w.AddAllFixedDrives(true, true, out notes);
++        Check(drives.Length >= 1, "std user: whole-device read+write mounts drives (" + string.Join(",", drives) + ") notes=" + string.Join(";", notes));
++        string wire = f.Substring(0, 1).ToUpperInvariant() + "/" + f.Substring(3).Replace('\\', '/');
++        BgFrame r = Put(w, wire, "s2", "edit", Sha("s1"));
++        Check(r.Code == BgStatus.Ok && File.ReadAllText(f) == "s2", "std user: edit succeeds with per-folder staging, status=" + BgStatus.Name(r.Code));
++        Check(File.Exists(Path.Combine(dir, "std.bg-backup.txt")) && File.ReadAllText(Path.Combine(dir, "std.bg-backup.txt")) == "s1", "std user: same-folder backup kept");
++        bool leftover = false;
++        foreach (string p in Directory.GetFileSystemEntries(dir)) if (Path.GetFileName(p).StartsWith(".alkobri")) leftover = true;
++        Check(!leftover, "std user: no temp/control files left in the folder");
++        bool rootCtrl = false;
++        foreach (DriveInfo d in DriveInfo.GetDrives()) if (d.DriveType == DriveType.Fixed && d.IsReady && Directory.Exists(Path.Combine(d.RootDirectory.FullName, ".alkobri"))) rootCtrl = true;
++        Check(!rootCtrl, "std user: no .alkobri control folder at any drive root");
++        string win = Path.Combine(Environment.GetEnvironmentVariable("WINDIR") ?? "C:\\Windows", "win.ini");
++        if (File.Exists(win))
++        {
++            string wr = win.Substring(0, 1).ToUpperInvariant() + "/" + win.Substring(3).Replace('\\', '/');
++            string cur = File.ReadAllText(win);
++            r = Put(w, wr, cur + ";x", "edit", Sha(cur));
++            Check(r.Code != BgStatus.Ok && File.ReadAllText(win) == cur, "std user: protected Windows file edit denied, file unchanged, status=" + BgStatus.Name(r.Code));
++        }
++        Console.WriteLine(failures == 0 ? "STDUSER TESTS PASS" : ("STDUSER TESTS FAIL " + failures));
++        return failures == 0 ? 0 : 1;
++    }
++
++    public static int Main(string[] args)
++    {
++        if (args.Length >= 2 && args[0] == "--stduser") return StdUser(args[1]);
++        string a = Path.Combine(Tmp(), "projA"), b = Path.Combine(Tmp(), "projB");
++        Directory.CreateDirectory(a); Directory.CreateDirectory(b);
++        File.WriteAllText(Path.Combine(a, "one.txt"), "alpha", new UTF8Encoding(false));
++        File.WriteAllText(Path.Combine(b, "two.txt"), "beta", new UTF8Encoding(false));
++        string outside = Path.Combine(Tmp(), "secret.txt");
++        File.WriteAllText(outside, "nope", new UTF8Encoding(false));
++
++        BgFsRouter r = new BgFsRouter();
++        string la = r.AddRoot(a, true, true), lb = r.AddRoot(b, true, true);
++        Check(la == "projA" && lb == "projB", "two approved roots get labels from folder names");
++
++        BgFrame f = Call(r, BgOp.List, new BgObject().Set("path", ""), null);
++        Check(f.Code == BgStatus.Ok && f.Meta.Get("entries") != null, "top-level list shows only approved roots");
++        f = Call(r, BgOp.Read, new BgObject().Set("path", "projA/one.txt"), null);
++        Check(f.Code == BgStatus.Ok && Encoding.UTF8.GetString(f.Payload) == "alpha", "read through root A label");
++        f = Call(r, BgOp.Read, new BgObject().Set("path", "projB/two.txt"), null);
++        Check(f.Code == BgStatus.Ok && Encoding.UTF8.GetString(f.Payload) == "beta", "read through root B label");
++        f = Call(r, BgOp.Read, new BgObject().Set("path", "projA/../projB/two.txt"), null);
++        Check(f.Code == BgStatus.BadPath, "dot-dot hop between roots refused");
++        f = Call(r, BgOp.Read, new BgObject().Set("path", "other/secret.txt"), null);
++        Check(f.Code == BgStatus.BadPath, "unknown root label refused");
++        f = Call(r, BgOp.Read, new BgObject().Set("path", "one.txt"), null);
++        Check(f.Code != BgStatus.Ok, "path without a root label is not served");
++        f = Call(r, BgOp.Read, new BgObject().Set("path", outside.Replace('\\', '/')), null);
++        Check(f.Code != BgStatus.Ok, "absolute path outside every root refused");
++        f = Call(r, BgOp.Put, new BgObject().Set("path", ""), null);
++        Check(f.Code == BgStatus.BadPath, "write at top level refused");
++
++        // Edit with same-folder backup inside root A, through the label.
++        string h = Sha("alpha");
++        f = Put(r, "projA/one.txt", "alpha2", "edit", h);
++        Check(f.Code == BgStatus.Ok && File.ReadAllText(Path.Combine(a, "one.txt")) == "alpha2", "edit through label replaces the file");
++        Check(File.Exists(Path.Combine(a, "one.bg-backup.txt")) && File.ReadAllText(Path.Combine(a, "one.bg-backup.txt")) == "alpha", "same-folder backup holds the verified pre-edit version");
++        Check(!File.Exists(Path.Combine(b, "one.bg-backup.txt")), "no backup leaked into the other root");
++
++        // Output mode reports a path that keeps the label namespace.
++        f = Put(r, "projB/two.txt", "beta2", "output", null);
++        Check(f.Code == BgStatus.Ok && f.Meta.GetString("path") != null && f.Meta.GetString("path").StartsWith("projB/"), "derived output path keeps the root label");
++        Check(File.ReadAllText(Path.Combine(b, "two.txt")) == "beta", "output mode left the original untouched");
++
++        // Root rules.
++        bool refused = false;
++        try { r.AddRoot(Path.Combine(a, "sub-not-yet"), true, true); } catch (Exception) { refused = true; }
++        Check(refused, "nonexistent root refused");
++        Directory.CreateDirectory(Path.Combine(a, "sub"));
++        refused = false;
++        try { r.AddRoot(Path.Combine(a, "sub"), true, true); } catch (BgJailException) { refused = true; }
++        Check(refused, "root nested inside an approved root refused (no overlap)");
++        refused = false;
++        try { r.AddRoot(Path.GetPathRoot(a), false, false); } catch (BgJailException) { refused = true; }
++        Check(refused, "AddRoot refuses a whole drive/filesystem root");
++
++        Check(r.RemoveRoot("projA") && r.Count == 1, "remove root");
++        f = Call(r, BgOp.Read, new BgObject().Set("path", "projA/one.txt"), null);
++        Check(f.Code == BgStatus.BadPath, "removed root is no longer reachable");
++
++        // Per-folder staging engine (the whole-device layout): no control folder in the root, no leftovers.
++        string pr = Path.Combine(Tmp(), "projP"), pc = Path.Combine(Tmp(), "ctrl");
++        Directory.CreateDirectory(pr);
++        File.WriteAllText(Path.Combine(pr, "p.txt"), "p1", new UTF8Encoding(false));
++        BgFsEngine pe = new BgFsEngine(pr, true, null, null, pc);
++        pe.AllowInPlaceEdit = true;
++        f = BgFrames.Decode(pe.HandleFrame(BgFrames.EncodeRequest(rid++, BgOp.Put, new BgObject().Set("path", "p.txt").Set("mode", "edit").Set("uploadId", "pf_0123456789").Set("seq", 0L).Set("total", 1L).Set("size", 2L).Set("sha256", Sha("p2")).Set("baseSha256", Sha("p1")), Str("p2"))));
++        Check(f.Code == BgStatus.Ok && File.ReadAllText(Path.Combine(pr, "p.txt")) == "p2", "per-folder staging edit works");
++        Check(File.ReadAllText(Path.Combine(pr, "p.bg-backup.txt")) == "p1", "per-folder staging keeps same-folder backup");
++        Check(!Directory.Exists(Path.Combine(pr, ".alkobri")), "per-folder staging creates no control folder in the root");
++        bool left = false;
++        foreach (string p in Directory.GetFileSystemEntries(pr)) if (Path.GetFileName(p).StartsWith(".alkobri")) left = true;
++        Check(!left, "per-folder staging leaves no temp file");
++        f = BgFrames.Decode(pe.HandleFrame(BgFrames.EncodeRequest(rid++, BgOp.Read, new BgObject().Set("path", ".alkobri-x.part"), null)));
++        Check(f.Code == BgStatus.BadPath, "temp-file prefix is not addressable");
++        File.WriteAllText(Path.Combine(pr, ".alkobri-zzz.part"), "t", new UTF8Encoding(false));
++        f = BgFrames.Decode(pe.HandleFrame(BgFrames.EncodeRequest(rid++, BgOp.List, new BgObject().Set("path", ""), null)));
++        Check(!BgJson.Write(f.Meta).Contains(".alkobri-zzz"), "temp files are not listed");
++
++        // Whole-device mode (Windows only: drive-letter labels).
++        if (Path.DirectorySeparatorChar == '\\')
++        {
++            BgFsRouter w = new BgFsRouter();
++            string[] notes;
++            string[] drives = w.AddAllFixedDrives(false, false, out notes);
++            Check(drives.Length >= 1, "whole-device mode mounts at least one fixed drive: " + string.Join(",", drives));
++            string rel = Path.Combine(b, "two.txt");
++            string wire = rel.Substring(0, 1).ToUpperInvariant() + "/" + rel.Substring(3).Replace('\\', '/');
++            f = Call(w, BgOp.Read, new BgObject().Set("path", wire), null);
++            Check(f.Code == BgStatus.Ok && Encoding.UTF8.GetString(f.Payload) == "beta", "whole-device read of a file by drive label");
++            f = Put(w, wire, "x", "edit", Sha("beta"));
++            Check(f.Code == BgStatus.Disabled, "whole-device read-only mode refuses writes");
++            f = Call(w, BgOp.Read, new BgObject().Set("path", "C/Windows/../Windows/win.ini"), null);
++            Check(f.Code == BgStatus.BadPath, "dot-dot refused in whole-device mode");
++            f = Call(w, BgOp.List, new BgObject().Set("path", ""), null);
++            Check(f.Code == BgStatus.Ok, "whole-device top-level list shows drives");
++
++            BgFsRouter ww = new BgFsRouter();
++            drives = ww.AddAllFixedDrives(true, true, out notes);
++            Check(drives.Length >= 1, "whole-device read+write mounts drives");
++            f = Put(ww, wire, "beta3", "edit", Sha("beta"));
++            Check(f.Code == BgStatus.Ok && File.ReadAllText(Path.Combine(b, "two.txt")) == "beta3", "whole-device edit works by drive label");
++            Check(File.Exists(Path.Combine(b, "two.bg-backup.txt")) && File.ReadAllText(Path.Combine(b, "two.bg-backup.txt")) == "beta", "whole-device edit keeps same-folder backup");
++        }
++
++        Console.WriteLine(failures == 0 ? "ROUTER TESTS PASS" : ("ROUTER TESTS FAIL " + failures));
++        return failures == 0 ? 0 : 1;
++    }
++}
