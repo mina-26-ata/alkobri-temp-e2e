@@ -1,0 +1,36 @@
+diff --git a/host-win/src/MainWindowAndEntry.cs b/host-win/src/MainWindowAndEntry.cs
+index 4132dc2..8457f02 100644
+--- a/host-win/src/MainWindowAndEntry.cs
++++ b/host-win/src/MainWindowAndEntry.cs
+@@ -31,6 +31,11 @@ namespace AlKobri.Host
+ 
+         private ActiveSessionBannerForm _floatingBanner;
+         private ActiveSessionContext _activeSession;
++        // Background file mode (bounded file jobs over frames 0x20/0x21). Null means disabled;
++        // enabling it is a separate explicit step: session approved AND the user picks the allowed folder
++        // AND chooses read-only or writes-enabled. Example:
++        //   _bgFsEngine = new BgFsEngine(allowedRoot, false, null, null); // read-only MVP
++        private volatile BgFsEngine _bgFsEngine;
+         private bool _listening;
+         private bool _forceNextKeyframe;
+         private long _lastViewerActivityMs;
+@@ -401,6 +406,19 @@ namespace AlKobri.Host
+                     byte[] pong = WireFrameCodec.EncodePong(ts, 0);
+                     _transport.SendBinaryAsync(sess.Cipher.Seal(pong));
+                 }
++                else if (msgType == BgFrames.MsgFsRequest)
++                {
++                    // The whole plaintext is one inner FS frame (0x20 ...). The engine never throws and
++                    // always answers with a 0x21 result frame. A null engine means the mode is off, so the
++                    // request is refused with DISABLED instead of touching the disk.
++                    byte[] fsResult;
++                    BgFsEngine eng = _bgFsEngine;
++                    if (eng == null)
++                        fsResult = BgFrames.EncodeResult(0, BgStatus.Disabled, new BgObject().Set("error", "background file mode is not enabled"), null);
++                    else
++                        fsResult = eng.HandleFrame(plain);
++                    _transport.SendBinaryAsync(sess.Cipher.Seal(fsResult));
++                }
+                 else if (msgType == WireFrameCodec.MsgInputCmd)
+                 {
+                     string jsonText = Encoding.UTF8.GetString(plain, 1, plain.Length - 1);
