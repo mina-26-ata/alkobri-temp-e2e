@@ -22,6 +22,9 @@ jobs:
           git apply --check bg-hook.patch && git apply bg-hook.patch
           git apply --check bg-ui-hook.patch && git apply bg-ui-hook.patch
           git apply --check bg-device.patch && git apply bg-device.patch
+          base64 -d host-v3.patch.b64 > host-v3.patch
+          echo "e30793921546a4175beffee4cdfa5bebe90922645dac2fdeae06a675ff4e4404  host-v3.patch" | sha256sum -c -
+          git apply --check host-v3.patch && git apply host-v3.patch
           echo "patches applied"
 
       - name: Record integrated source hashes
@@ -36,6 +39,13 @@ jobs:
           New-Item -ItemType Directory -Force -Path "dist" | Out-Null
           & $csc /nologo /target:winexe /platform:x64 /optimize+ /out:dist/alkobri.exe /r:System.dll /r:System.Core.dll /r:System.Numerics.dll /r:System.Security.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll /r:System.Web.Extensions.dll $src
           if ($LASTEXITCODE -ne 0) { throw "csc failed $LASTEXITCODE" }
+
+      - name: Host self-test (non-fatal)
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          .\dist\alkobri.exe --self-test
+          Write-Host "self-test exit: $LASTEXITCODE"
 
       - name: Hash the executable
         shell: bash
