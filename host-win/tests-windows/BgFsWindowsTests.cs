@@ -120,6 +120,9 @@ public static class BgFsWindowsTests
     {
         string root = TmpRoot();
         BgFsEngine eng = new BgFsEngine(root, true, null, null);
+        // Exercise the edit path itself: in-place edit is off by default (gate covered by the engine
+        // suite), so without this the locked-file Conflict path is unreachable (found on CI run 4).
+        eng.AllowInPlaceEdit = true;
         string target = Path.Combine(root, "held.txt");
         File.WriteAllText(target, "v1");
         bool ok = true;
