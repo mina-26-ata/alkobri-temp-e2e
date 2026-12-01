@@ -126,11 +126,12 @@ public static class BgFsWindowsTests
         using (new FileStream(target, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
         {
             BgFrame r = PutFile(eng, "held.txt", "v2", "edit", Sha("v1"));
-            if (r.Code != BgStatus.Conflict) ok = false;
+            if (r.Code != BgStatus.Conflict) { Console.WriteLine("  diag edit status=" + BgStatus.Name(r.Code) + " error=" + (r.Meta == null ? "-" : r.Meta.GetString("error"))); ok = false; }
             // NOTE: on Windows a FileShare.None hold also blocks this process's own new opens, so the
             // content check must wait until after the hold is released (found on windows-latest CI).
         }
-        if (ReadText(target) != "v1") ok = false;
+        string after = ReadText(target);
+        if (after != "v1") { Console.WriteLine("  diag content after=[" + after + "]"); ok = false; }
         Check(ok, "file held exclusively elsewhere: edit refused, content untouched");
     }
 
