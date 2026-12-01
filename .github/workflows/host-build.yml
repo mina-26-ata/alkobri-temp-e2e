@@ -1,0 +1,49 @@
+name: host-build
+on:
+  workflow_dispatch:
+
+jobs:
+  build-host:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Normalize line endings to committed bytes
+        shell: bash
+        run: |
+          git config core.autocrlf false
+          git rm -r --cached . -q
+          git reset --hard -q
+
+      - name: Apply background-mode patches
+        shell: bash
+        run: |
+          git apply --check bg-hook.patch && git apply bg-hook.patch
+          git apply --check bg-ui-hook.patch && git apply bg-ui-hook.patch
+          echo "patches applied"
+
+      - name: Record integrated source hashes
+        shell: bash
+        run: sha256sum host-win/src/*.cs | sort
+
+      - name: Build host with in-box csc.exe
+        shell: pwsh
+        run: |
+          $csc = "C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
+          $src = Get-ChildItem -Path "host-win/src" -Filter "*.cs" | Sort-Object Name | Select-Object -ExpandProperty FullName
+          New-Item -ItemType Directory -Force -Path "dist" | Out-Null
+          & $csc /nologo /target:winexe /platform:x64 /optimize+ /out:dist/alkobri.exe /r:System.dll /r:System.Core.dll /r:System.Numerics.dll /r:System.Security.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll /r:System.Web.Extensions.dll $src
+          if ($LASTEXITCODE -ne 0) { throw "csc failed $LASTEXITCODE" }
+
+      - name: Hash the executable
+        shell: bash
+        run: sha256sum dist/alkobri.exe | tee artifact-sha.txt
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: alkobri-host-exe
+          path: |
+            dist/alkobri.exe
+            artifact-sha.txt
