@@ -199,6 +199,10 @@ export class HostSessionMachine {
         await this._sendInputAck(cmd.cmd_id, ackStatus, 0, 0);
         return;
       }
+      if (cmd.op === "input_batch") {
+        await this._executeInputBatch(cmd);
+        return;
+      }
       await this._executeAtomicInput(cmd);
     }
   }
@@ -586,6 +590,11 @@ export class HostSessionMachine {
   }
 
   async _executeAtomicInput(cmd) {
+    const res = this._dispatchAtomicEvents(cmd);
+    await this._sendInputAck(cmd.cmd_id, res.status, res.insertedCount, res.expectedCount);
+  }
+
+  _dispatchAtomicEvents(cmd) {
     const ABS_VDESK_MOVE = MOUSEEVENTF.MOVE | MOUSEEVENTF.ABSOLUTE | MOUSEEVENTF.VIRTUALDESK; // 0xC001
     let events = [];
     let leaseDurationMs = 300;
@@ -648,9 +657,9 @@ export class HostSessionMachine {
         events.push({ kind: INPUT_KIND.MOUSE, dx, dy, mouseData: cmd.dx, dwFlags: MOUSEEVENTF.HWHEEL });
       }
     } else if (cmd.op === "request_keyframe") {
-      this.executedCommandsLog.push({ cmd, events: [], result: { status: INPUT_ACK_STATUS.OK } });
-      await this._sendInputAck(cmd.cmd_id, INPUT_ACK_STATUS.OK, 0, 0);
-      return;
+      const res = { status: INPUT_ACK_STATUS.OK, insertedCount: 0, expectedCount: 0 };
+      this.executedCommandsLog.push({ cmd, events: [], result: res });
+      return res;
     }
 
     const res = executeSendInputChecked({
@@ -662,7 +671,81 @@ export class HostSessionMachine {
       leaseDurationMs,
     });
     this.executedCommandsLog.push({ cmd, events, result: res });
-    await this._sendInputAck(cmd.cmd_id, res.status, res.insertedCount, res.expectedCount);
+    return res;
+  }
+
+  // input_batch: execute steps sequentially with REAL waits between them on the
+  // host side (timed gestures: press-hold-drag, slow sweeps). One ACK at the end.
+  // Aborts on the first non-OK step; force-releases any button still held.
+  async _executeInputBatch(cmd) {
+    const ABS_VDESK_MOVE = MOUSEEVENTF.MOVE | MOUSEEVENTF.ABSOLUTE | MOUSEEVENTF.VIRTUALDESK; // 0xC001
+    const pressed = new Set();
+    let inserted = 0;
+    let expected = 0;
+    let status = INPUT_ACK_STATUS.OK;
+    const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+    for (const step of cmd.steps) {
+      if (step.op === "wait") {
+        await sleep(step.ms);
+        continue;
+      }
+      let res;
+      if (step.op === "mouse_button") {
+        const events = [];
+        if (step.x !== undefined) {
+          const { dx, dy } = this._toVirtualDeskAbs(step.x, step.y);
+          events.push({ kind: INPUT_KIND.MOUSE, dx, dy, dwFlags: ABS_VDESK_MOVE });
+        }
+        const flag =
+          step.button === "right"
+            ? step.down
+              ? MOUSEEVENTF.RIGHTDOWN
+              : MOUSEEVENTF.RIGHTUP
+            : step.down
+              ? MOUSEEVENTF.LEFTDOWN
+              : MOUSEEVENTF.LEFTUP;
+        events.push({ kind: INPUT_KIND.MOUSE, dx: 0, dy: 0, dwFlags: flag });
+        res = executeSendInputChecked({
+          events,
+          sendInputFn: this.sendInputDriver,
+          checkBlockReasonFn: this.checkBlockReasonFn,
+          ledger: this.inputLedger,
+          nowMs: this.nowFn(),
+          leaseDurationMs: 3000,
+        });
+        if (res.status === INPUT_ACK_STATUS.OK) {
+          if (step.down) pressed.add(step.button);
+          else pressed.delete(step.button);
+        }
+        this.executedCommandsLog.push({ cmd: { cmd_id: cmd.cmd_id, ...step }, events, result: res });
+      } else {
+        res = this._dispatchAtomicEvents({ cmd_id: cmd.cmd_id, ...step });
+      }
+      inserted += res.insertedCount;
+      expected += res.expectedCount;
+      if (res.status !== INPUT_ACK_STATUS.OK) {
+        status = res.status;
+        break;
+      }
+    }
+
+    if (pressed.size > 0) {
+      const releaseEvents = [...pressed].map((b) => ({
+        kind: INPUT_KIND.MOUSE,
+        dx: 0,
+        dy: 0,
+        dwFlags: b === "right" ? MOUSEEVENTF.RIGHTUP : MOUSEEVENTF.LEFTUP,
+      }));
+      this.sendInputDriver(releaseEvents);
+      this.executedCommandsLog.push({
+        cmd: { cmd_id: cmd.cmd_id, op: "batch_force_release" },
+        events: releaseEvents,
+        result: { status: INPUT_ACK_STATUS.OK },
+      });
+    }
+
+    await this._sendInputAck(cmd.cmd_id, status, inserted, expected);
   }
 
   _flushPendingInputReleases() {
