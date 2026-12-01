@@ -23,6 +23,9 @@
     "maxDiscreteInputsPerSec": 30,
     "chordLeaseMs": 300,
     "dragLeaseMs": 2000,
+    "maxBatchSteps": 24,
+    "maxBatchStepWaitMs": 500,
+    "maxBatchTotalWaitMs": 2000,
     "guardPollIntervalMs": 250,
     "heartbeatIntervalMs": 1000,
     "heartbeatTimeoutMs": 3000
