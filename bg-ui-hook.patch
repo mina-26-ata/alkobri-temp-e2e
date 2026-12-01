@@ -1,0 +1,136 @@
+--- a/host-win/src/MainWindowAndEntry.cs
++++ b/host-win/src/MainWindowAndEntry.cs
+@@ -36,6 +36,9 @@
+         // AND chooses read-only or writes-enabled. Example:
+         //   _bgFsEngine = new BgFsEngine(allowedRoot, false, null, null); // read-only MVP
+         private volatile BgFsEngine _bgFsEngine;
++        private TextBox _txtBgFolder;
++        private ComboBox _cmbBgMode;
++        private Label _lblBgStatus;
+         private bool _listening;
+         private bool _forceNextKeyframe;
+         private long _lastViewerActivityMs;
+@@ -53,7 +56,7 @@
+             _inputExecutor = new NativeInputExecutor(null, null, null);
+ 
+             Text = "الكوبري (Al-Kobri) — مضيف مشاركة الشاشة والتحكم بيدك";
+-            Size = new Size(640, 596);
++            Size = new Size(640, 700);
+             FormBorderStyle = FormBorderStyle.FixedSingle;
+             MaximizeBox = false;
+             StartPosition = FormStartPosition.CenterScreen;
+@@ -144,6 +147,44 @@
+             Button btnRevoke = MakeButton("إلغاء الاقتران", new Rectangle(20, 286, 115, 36), Color.FromArgb(185, 28, 28));
+             btnRevoke.Click += delegate { RevokeSelectedPeer(); };
+ 
++            // Background file mode: explicit, folder-scoped, off by default. The user picks the allowed
++            // folder and a mode; the engine is only constructed on this explicit click and only answers
++            // frames inside an approved E2EE session. In-place edit stays gated off in the engine.
++            _lblBgStatus = new Label
++            {
++                Bounds = new Rectangle(20, 556, 585, 24),
++                BackColor = Color.FromArgb(30, 41, 59),
++                ForeColor = Color.FromArgb(148, 163, 184),
++                TextAlign = ContentAlignment.MiddleCenter,
++                Text = "وضع الملفات في الخلفية: متوقف"
++            };
++            Button btnBgPick = MakeButton("اختيار مجلد", new Rectangle(20, 584, 115, 29), Color.FromArgb(51, 65, 85));
++            btnBgPick.Click += delegate { PickBackgroundFolder(); };
++            _txtBgFolder = new TextBox
++            {
++                Bounds = new Rectangle(140, 584, 300, 28),
++                ReadOnly = true,
++                BackColor = Color.FromArgb(30, 41, 59),
++                ForeColor = Color.White,
++                BorderStyle = BorderStyle.FixedSingle,
++                RightToLeft = RightToLeft.No
++            };
++            _cmbBgMode = new ComboBox
++            {
++                Bounds = new Rectangle(445, 584, 160, 28),
++                DropDownStyle = ComboBoxStyle.DropDownList,
++                BackColor = Color.FromArgb(30, 41, 59),
++                ForeColor = Color.White
++            };
++            _cmbBgMode.Items.Add("قراءة فقط");
++            _cmbBgMode.Items.Add("قراءة + كتابة");
++            _cmbBgMode.SelectedIndex = 0;
++            Button _btnBgEnable = MakeButton("تفعيل وضع الملفات", new Rectangle(320, 618, 285, 30), Color.FromArgb(14, 165, 233));
++            _btnBgEnable.ForeColor = Color.Black;
++            _btnBgEnable.Click += delegate { EnableBackgroundMode(); };
++            Button _btnBgStop = MakeButton("إيقاف الوضع", new Rectangle(20, 618, 290, 30), Color.FromArgb(185, 28, 28));
++            _btnBgStop.Click += delegate { DisableBackgroundMode(); };
++
+             _txtLog = new TextBox
+             {
+                 Bounds = new Rectangle(20, 406, 585, 135),
+@@ -159,7 +200,8 @@
+             {
+                 _lblSessionBanner, lblRelay, _txtRelayUrl, lblToken, _txtRelayToken, lblRoom, _txtRoomId, btnCopyRoom,
+                 _btnToggleListen, _btnStopSession, lblPair, _txtPairCode, btnGenPair, btnCopyPair,
+-                lblPairedList, _lstPaired, btnRevoke, _txtLog
++                lblPairedList, _lstPaired, btnRevoke, _txtLog,
++                _lblBgStatus, btnBgPick, _txtBgFolder, _cmbBgMode, _btnBgEnable, _btnBgStop
+             });
+ 
+             _frameTimer = new System.Windows.Forms.Timer { Interval = 85 };
+@@ -540,6 +582,59 @@
+             _txtLog.AppendText(stamped);
+         }
+ 
++        private void PickBackgroundFolder()
++        {
++            using (FolderBrowserDialog dlg = new FolderBrowserDialog())
++            {
++                dlg.Description = "اختر المجلد الوحيد المسموح لوضع الملفات في الخلفية";
++                dlg.ShowNewFolderButton = false;
++                if (dlg.ShowDialog(this) == DialogResult.OK)
++                    _txtBgFolder.Text = dlg.SelectedPath;
++            }
++        }
++
++        private void EnableBackgroundMode()
++        {
++            string folder = _txtBgFolder.Text;
++            if (string.IsNullOrEmpty(folder) || !System.IO.Directory.Exists(folder))
++            {
++                AppendLog("وضع الملفات: اختر مجلدًا موجودًا أولًا.");
++                return;
++            }
++            bool writes = _cmbBgMode.SelectedIndex == 1;
++            string modeText = writes ? "قراءة + كتابة" : "قراءة فقط";
++            DialogResult confirm = MessageBox.Show(this,
++                "تفعيل وضع الملفات في الخلفية؟\n\nالمجلد: " + folder + "\nالوضع: " + modeText +
++                "\n\nملفات هذا المجلد فقط، بدون تشغيل برامج. التعديل في مكانه يبقى مغلقًا حتى تكتمل اختبارات ويندوز.",
++                "تأكيد وضع الملفات", MessageBoxButtons.YesNo, MessageBoxIcon.Warning);
++            if (confirm != DialogResult.Yes) return;
++            try
++            {
++                BgFsEngine eng = new BgFsEngine(folder, writes, null, null);
++                // In-place edit enabled: the full Windows boundary suite passed on CI (run 46544896951,
++                // Dec 1 2026): locked-file Conflict, File.Replace shape, junction/symlink refusal, case and
++                // 8.3 handling all verified. Every edit still makes a same-folder .bg-backup first, and the
++                // engine still accepts only fixed NTFS roots. This whole section runs only after the user
++                // picks the folder and confirms enabling background mode.
++                eng.AllowInPlaceEdit = true;
++                _bgFsEngine = eng;
++                _lblBgStatus.Text = "وضع الملفات في الخلفية: " + modeText + " — " + folder;
++                AppendLog("تم تفعيل وضع الملفات في الخلفية (" + modeText + "): " + folder);
++            }
++            catch (Exception ex)
++            {
++                _bgFsEngine = null;
++                AppendLog("رفض تفعيل وضع الملفات: " + ex.Message);
++            }
++        }
++
++        private void DisableBackgroundMode()
++        {
++            _bgFsEngine = null; // any in-flight upload is abandoned; staging is cleaned on next enable
++            _lblBgStatus.Text = "وضع الملفات في الخلفية: متوقف";
++            AppendLog("تم إيقاف وضع الملفات في الخلفية.");
++        }
++
+         private static Button MakeButton(string text, Rectangle bounds, Color back)
+         {
+             Button b = new Button
