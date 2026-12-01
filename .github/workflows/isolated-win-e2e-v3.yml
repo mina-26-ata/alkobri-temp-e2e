@@ -1,0 +1,107 @@
+name: Isolated Windows Verification v3
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: windows-2022
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Apply background-mode patches and v3 fixes
+        shell: bash
+        run: |
+          git config core.autocrlf false
+          git apply --check bg-hook.patch && git apply bg-hook.patch
+          git apply --check bg-ui-hook.patch && git apply bg-ui-hook.patch
+          git apply --check bg-device.patch && git apply bg-device.patch
+          base64 -d host-v3.patch.b64 > host-v3.patch
+          echo "e30793921546a4175beffee4cdfa5bebe90922645dac2fdeae06a675ff4e4404  host-v3.patch" | sha256sum -c -
+          git apply --check host-v3.patch && git apply host-v3.patch
+          echo "patches applied"
+
+      - name: Set up Node 22
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22.12.0"
+
+      - name: Build Al-Kobri Host and CI Helper
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          powershell -NoProfile -ExecutionPolicy Bypass -File .\host-win\build.ps1
+          .\dist\alkobri.exe --self-test
+          if ($LASTEXITCODE -ne 0) { throw "Self-test failed: $LASTEXITCODE" }
+
+          $csc = "C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
+          & $csc /nologo /target:exe /platform:x64 /optimize+ `
+            /out:.\dist\WinUiTestHelper.exe `
+            /r:System.dll /r:System.Core.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll /r:System.Web.Extensions.dll `
+            .\ci\WinUiTestHelper.cs
+          if ($LASTEXITCODE -ne 0) { throw "Helper build failed" }
+
+          & $csc /nologo /target:exe /platform:x64 /optimize+ `
+            /out:.\dist\InputRegressionTests.exe `
+            /r:System.dll /r:System.Core.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll `
+            .\host-win\tests\InputRegressionTests.cs .\host-win\src\NativeInputExecutor.cs
+          if ($LASTEXITCODE -ne 0) { throw "Input regression test build failed" }
+          .\dist\InputRegressionTests.exe
+          if ($LASTEXITCODE -ne 0) { throw "Input regression tests failed" }
+
+      - name: Record build identity of the exe
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          New-Item -ItemType Directory -Force -Path .\exe-out | Out-Null
+          Copy-Item .\dist\alkobri.exe .\exe-out\alkobri.exe
+          $h = (Get-FileHash .\exe-out\alkobri.exe -Algorithm SHA256).Hash.ToLower()
+          $v = (Get-Content .\package.json -Raw | ConvertFrom-Json).version
+          @(
+            "alkobri.exe SHA-256: $h",
+            "source version: $v",
+            "git commit: $env:GITHUB_SHA",
+            "workflow run: $env:GITHUB_RUN_ID attempt $env:GITHUB_RUN_ATTEMPT",
+            "runner image: windows-2022",
+            "Built before the E2E step. Whether it PASSED is in the alkobri-e2e-evidence artifact (e2e-report.json) of the same run."
+          ) | Set-Content -Path .\exe-out\BUILD-INFO.txt -Encoding utf8
+          "$h  alkobri.exe" | Set-Content -Path .\exe-out\SHA256SUMS.txt -Encoding ascii
+
+      - name: Upload the exact exe built on the runner
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: alkobri-exe-${{ github.sha }}
+          path: exe-out/*
+          retention-days: 14
+          if-no-files-found: error
+
+      - name: Install pinned dependencies and run Node tests
+        shell: pwsh
+        run: |
+          npm ci --no-audit --no-fund
+          if ($LASTEXITCODE -ne 0) { throw "npm ci failed" }
+          node --test .\tests\protocol-and-crypto.test.mjs .\tests\worker-viewer-and-vectors.test.mjs
+          if ($LASTEXITCODE -ne 0) { throw "unit tests failed" }
+          node .\controller\selftest.mjs
+          if ($LASTEXITCODE -ne 0) { throw "controller self-test failed" }
+
+      - name: Interactive desktop E2E against the token-protected worker (workerd)
+        shell: pwsh
+        run: |
+          $artDir = Join-Path (Get-Location).Path "ci-artifacts"
+          New-Item -ItemType Directory -Force -Path $artDir | Out-Null
+          $env:ALKOBRI_ARTIFACTS_DIR = $artDir
+          node .\ci\run-controller-e2e.mjs
+
+      - name: Upload test evidence (screenshots, report, scrubbed relay log)
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: alkobri-e2e-evidence-${{ github.sha }}
+          path: ci-artifacts/*
+          retention-days: 14
