@@ -363,8 +363,91 @@ export function validateAtomicInputCommand(cmd, screenBounds = null) {
   }
 }
 
+export const BATCH_LIMITS = {
+  maxSteps: 24,
+  maxStepWaitMs: 500,
+  maxTotalWaitMs: 2000,
+};
+
+function checkBatchCoord(x, y, screenBounds) {
+  if (!Number.isInteger(x) || !Number.isInteger(y) || x < 0 || y < 0 || x > 0xffff || y > 0xffff) {
+    return false;
+  }
+  if (screenBounds && (x >= screenBounds.captureW || y >= screenBounds.captureH)) {
+    return false;
+  }
+  return true;
+}
+
+// input_batch: a bounded sequence of atomic ops executed on the host with REAL
+// waits between steps (timed gestures, e.g. press-hold-drag on web knobs).
+// Steps: any atomic op (except input_batch / mouse_hold_*), {"op":"wait","ms":N},
+// and {"op":"mouse_button","button":"left|right","down":bool,"x"?,"y"?}.
+// Every mouse_button down must be paired with a later up for the same button in
+// the same batch; the host force-releases anything still down when the batch ends.
+export function validateInputBatchCommand(cmd, screenBounds = null) {
+  if (!cmd || typeof cmd !== "object") {
+    throw new Error("Input command must be an object");
+  }
+  if (!Number.isInteger(cmd.cmd_id) || cmd.cmd_id < 0 || cmd.cmd_id > 0xffffffff) {
+    throw new Error("Invalid cmd_id");
+  }
+  if (!Array.isArray(cmd.steps) || cmd.steps.length === 0 || cmd.steps.length > BATCH_LIMITS.maxSteps) {
+    throw new Error(`input_batch steps must be 1..${BATCH_LIMITS.maxSteps}`);
+  }
+  let totalWait = 0;
+  const pressed = new Set();
+  for (const step of cmd.steps) {
+    if (!step || typeof step !== "object") {
+      throw new Error("batch step must be an object");
+    }
+    if (step.op === "wait") {
+      if (!Number.isInteger(step.ms) || step.ms < 0 || step.ms > BATCH_LIMITS.maxStepWaitMs) {
+        throw new Error(`wait ms must be 0..${BATCH_LIMITS.maxStepWaitMs}`);
+      }
+      totalWait += step.ms;
+      continue;
+    }
+    if (step.op === "mouse_button") {
+      if (step.button !== "left" && step.button !== "right") {
+        throw new Error("Invalid mouse_button button");
+      }
+      if (typeof step.down !== "boolean") {
+        throw new Error("mouse_button down must be a boolean");
+      }
+      if (step.x !== undefined && !checkBatchCoord(step.x, step.y, screenBounds)) {
+        return { valid: false, ackStatus: INPUT_ACK_STATUS.OUT_OF_BOUNDS };
+      }
+      if (step.down) {
+        if (pressed.has(step.button)) throw new Error("mouse_button down twice without up");
+        pressed.add(step.button);
+      } else {
+        if (!pressed.has(step.button)) throw new Error("mouse_button up without a prior down");
+        pressed.delete(step.button);
+      }
+      continue;
+    }
+    if (step.op === "input_batch" || (typeof step.op === "string" && step.op.startsWith("mouse_hold_"))) {
+      throw new Error(`op not allowed inside input_batch: ${step.op}`);
+    }
+    const check = validateAtomicInputCommand({ cmd_id: cmd.cmd_id, ...step }, screenBounds);
+    if (!check.valid) return check;
+  }
+  if (totalWait > BATCH_LIMITS.maxTotalWaitMs) {
+    throw new Error(`total batch wait exceeds ${BATCH_LIMITS.maxTotalWaitMs}ms`);
+  }
+  if (pressed.size !== 0) {
+    throw new Error("mouse_button down without a matching up in the same batch");
+  }
+  return { valid: true };
+}
+
 export function encodeInputCommand(cmd) {
-  validateAtomicInputCommand(cmd);
+  if (cmd && cmd.op === "input_batch") {
+    validateInputBatchCommand(cmd);
+  } else {
+    validateAtomicInputCommand(cmd);
+  }
   const jsonBytes = utf8Bytes(JSON.stringify(cmd));
   return concatBytes(new Uint8Array([MSG_TYPE.INPUT_CMD]), jsonBytes);
 }
@@ -374,7 +457,9 @@ export function decodeInputCommand(bytes, screenBounds = null) {
     throw new Error("Invalid INPUT_CMD frame");
   }
   const cmd = JSON.parse(textDecoder.decode(bytes.subarray(1)));
-  const check = validateAtomicInputCommand(cmd, screenBounds);
+  const check = cmd && cmd.op === "input_batch"
+    ? validateInputBatchCommand(cmd, screenBounds)
+    : validateAtomicInputCommand(cmd, screenBounds);
   return { cmd, ...check };
 }
 
