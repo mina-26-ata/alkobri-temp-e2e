@@ -1,0 +1,103 @@
+name: bg-device-tests
+
+on:
+  workflow_dispatch:
+
+jobs:
+  device-tests:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Normalize line endings to committed bytes
+        shell: bash
+        run: |
+          git config core.autocrlf false
+          git rm -r --cached . -q
+          git reset --hard -q
+
+      - name: Apply background-mode patches
+        shell: bash
+        run: |
+          git apply --check bg-hook.patch && git apply bg-hook.patch
+          git apply --check bg-ui-hook.patch && git apply bg-ui-hook.patch
+          git apply --check bg-device.patch && git apply bg-device.patch
+          sha256sum host-win/src/*.cs | sort
+
+      - name: Compile engine checks
+        shell: cmd
+        run: '"%WINDIR%\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /nologo /langversion:5 /out:BgFsTests.exe host-win\src\BgJson.cs host-win\src\BgFrames.cs host-win\src\BgPathJail.cs host-win\src\BgFsEngine.cs host-win\tests\BgFsTests.cs'
+
+      - name: Run engine checks
+        shell: cmd
+        run: BgFsTests.exe host-win\tests\vectors.json
+
+      - name: Compile router tests
+        shell: cmd
+        run: '"%WINDIR%\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /nologo /langversion:5 /out:BgFsRouterTests.exe host-win\src\BgJson.cs host-win\src\BgFrames.cs host-win\src\BgPathJail.cs host-win\src\BgFsEngine.cs host-win\src\BgFsRouter.cs host-win\tests\BgFsRouterTests.cs'
+
+      - name: Run router tests (multi-root and whole-device on the runner)
+        shell: cmd
+        run: BgFsRouterTests.exe
+
+      - name: Standard-user (non-admin) whole-device test
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $chars = (48..57) + (65..90) + (97..122)
+          $plain = "Kb1!" + (-join ($chars | Get-Random -Count 20 | ForEach-Object { [char]$_ }))
+          $sec = ConvertTo-SecureString $plain -AsPlainText -Force
+          try { New-LocalUser -Name kbstd -Password $sec -AccountNeverExpires | Out-Null } catch { Write-Host "SKIP standard-user test: cannot create local user: $_"; exit 0 }
+          $isAdmin = (Get-LocalGroupMember -Group Administrators -ErrorAction SilentlyContinue | Where-Object { $_.Name -like "*kbstd" }) -ne $null
+          Write-Host "kbstd in Administrators: $isAdmin"
+          New-Item -ItemType Directory -Force -Path C:\kbstd | Out-Null
+          icacls C:\kbstd /grant "kbstd:(OI)(CI)M" | Out-Null
+          Copy-Item BgFsRouterTests.exe C:\kbstd\t.exe
+          $cred = New-Object System.Management.Automation.PSCredential("$env:COMPUTERNAME\kbstd", $sec)
+          try {
+            $p = Start-Process -FilePath C:\kbstd\t.exe -ArgumentList "--stduser","C:\kbstd" -Credential $cred -LoadUserProfile -WorkingDirectory C:\kbstd -RedirectStandardOutput C:\kbstd\out.txt -RedirectStandardError C:\kbstd\err.txt -PassThru -Wait
+          } catch { Write-Host "SKIP standard-user test: cannot start process as kbstd: $_"; exit 0 }
+          Get-Content C:\kbstd\out.txt
+          Get-Content C:\kbstd\err.txt -ErrorAction SilentlyContinue
+          if ($p.ExitCode -ne 0) { throw "standard-user test failed, exit $($p.ExitCode)" }
+
+      - name: Compile Windows boundary tests
+        shell: cmd
+        run: '"%WINDIR%\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /nologo /langversion:5 /out:BgFsWindowsTests.exe host-win\src\BgJson.cs host-win\src\BgFrames.cs host-win\src\BgPathJail.cs host-win\src\BgFsEngine.cs host-win\tests-windows\BgFsWindowsTests.cs'
+
+      - name: Run Windows boundary tests
+        shell: cmd
+        run: BgFsWindowsTests.exe
+
+      - name: Render overlay pixels
+        shell: cmd
+        run: '"%WINDIR%\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /nologo /langversion:5 /r:System.Drawing.dll /r:System.Windows.Forms.dll /out:OverlayShot.exe host-win\src\HostGuiForms.cs ci\OverlayShot.cs && OverlayShot.exe .'
+
+      - name: Upload overlay images
+        uses: actions/upload-artifact@v4
+        with:
+          name: overlay-shots
+          path: |
+            overlay-raw.png
+            overlay-blend.png
+
+      - name: Build host with in-box csc.exe
+        shell: pwsh
+        run: |
+          $csc = "C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
+          $src = Get-ChildItem -Path "host-win/src" -Filter "*.cs" | Sort-Object Name | Select-Object -ExpandProperty FullName
+          New-Item -ItemType Directory -Force -Path "dist" | Out-Null
+          & $csc /nologo /target:winexe /platform:x64 /optimize+ /out:dist/alkobri.exe /r:System.dll /r:System.Core.dll /r:System.Numerics.dll /r:System.Security.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll /r:System.Web.Extensions.dll $src
+          if ($LASTEXITCODE -ne 0) { throw "csc failed $LASTEXITCODE" }
+
+      - name: Hash the executable
+        shell: bash
+        run: sha256sum dist/alkobri.exe | tee artifact-sha.txt
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: alkobri-host-exe-device
+          path: |
+            dist/alkobri.exe
+            artifact-sha.txt
