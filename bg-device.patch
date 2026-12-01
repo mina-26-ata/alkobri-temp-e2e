@@ -1,9 +1,9 @@
 diff --git a/ci/OverlayShot.cs b/ci/OverlayShot.cs
 new file mode 100644
-index 0000000..afd2471
+index 0000000..8b7b3d8
 --- /dev/null
 +++ b/ci/OverlayShot.cs
-@@ -0,0 +1,59 @@
+@@ -0,0 +1,62 @@
 +// Renders the session overlay with Form.DrawToBitmap (works on a headless runner) and writes PNGs:
 +// overlay-raw.png (3x zoom of the pill at full opacity) and overlay-blend.png (the pill alpha-blended at its real
 +// 0.6 opacity over a browser-tab-bar-like backdrop, to judge readability and tab coverage at true size).
@@ -21,8 +21,10 @@ index 0000000..afd2471
 +        string dir = args.Length > 0 ? args[0] : ".";
 +        ActiveSessionBannerForm f = new ActiveSessionBannerForm();
 +        f.SetAssistantLabel("الكوبري");
-+        f.CreateControl();
-+        IntPtr h = f.Handle; // force handle creation without showing
++        f.Show(); // controls only render through DrawToBitmap once the form is visible
++        Application.DoEvents();
++        System.Threading.Thread.Sleep(500);
++        Application.DoEvents();
 +        Bitmap full = new Bitmap(f.Width, f.Height);
 +        f.DrawToBitmap(full, new Rectangle(0, 0, f.Width, f.Height));
 +        Bitmap pill = full.Clone(new Rectangle(0, 13, f.Width, f.Height - 13), full.PixelFormat); // the visible Region
@@ -59,6 +61,7 @@ index 0000000..afd2471
 +        desk.Save(System.IO.Path.Combine(dir, "overlay-blend.png"), ImageFormat.Png);
 +        foreach (string n in new string[] { "overlay-raw.png", "overlay-blend.png" })
 +            Console.WriteLine("B64 " + n + " " + Convert.ToBase64String(System.IO.File.ReadAllBytes(System.IO.Path.Combine(dir, n))));
++        f.Close();
 +        Console.WriteLine("opacity=" + f.Opacity + " window=" + f.Width + "x" + f.Height + " visible=" + pill.Width + "x" + pill.Height + " TopMost=" + f.TopMost);
 +        return 0;
 +    }
