@@ -19,9 +19,9 @@ jobs:
           New-Item -ItemType Directory -Force -Path "dist" | Out-Null
           & $csc /nologo /target:winexe /platform:x64 /optimize+ /out:dist/alkobri.exe /r:System.dll /r:System.Core.dll /r:System.Numerics.dll /r:System.Security.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll /r:System.Web.Extensions.dll $src
           if ($LASTEXITCODE -ne 0) { throw "csc failed $LASTEXITCODE" }
-          & $csc /nologo /target:exe /out:dist/good.exe ci/fake/Good.cs
+          & $csc /nologo /target:exe /out:dist/good.exe (Resolve-Path ci/fake/Good.cs).Path
           if ($LASTEXITCODE -ne 0) { throw "csc good failed" }
-          & $csc /nologo /target:exe /out:dist/bad.exe ci/fake/Bad.cs
+          & $csc /nologo /target:exe /out:dist/bad.exe (Resolve-Path ci/fake/Bad.cs).Path
           if ($LASTEXITCODE -ne 0) { throw "csc bad failed" }
 
       - name: Host crypto self-test (non-fatal)
