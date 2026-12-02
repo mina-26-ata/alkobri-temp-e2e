@@ -709,6 +709,15 @@ namespace AlKobri.Host
                 Rectangle virtualBounds = SystemInformation.VirtualScreen;
                 InputExecutionResult res = _inputExecutor.ExecuteCommand(cmd, primaryBounds, virtualBounds);
                 io.EnqueueControl(WireFrameCodec.EncodeInputAck(cmdId, res.AckStatus, res.InsertedCount, res.ExpectedCount));
+                // v4.0.1 macro support: after an input_batch the caller usually wants one
+                // fresh full frame instead of per-step screenshots; "keyframe_after": true
+                // forces the next frame to be a keyframe so the post-macro screen arrives fast.
+                object kfa;
+                if (op == "input_batch" && cmd.TryGetValue("keyframe_after", out kfa) && kfa != null
+                    && (Convert.ToString(kfa) == "true" || Convert.ToString(kfa) == "True"))
+                {
+                    _forceNextKeyframe = true;
+                }
             }
         }
 

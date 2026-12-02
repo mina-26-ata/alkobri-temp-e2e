@@ -494,9 +494,9 @@ namespace AlKobri.Host
         }
 
         // ---- input_batch: timed step sequences (real waits on the host) -----------------
-        private const int MaxBatchSteps = 24;
-        private const int MaxBatchStepWaitMs = 500;
-        private const int MaxBatchTotalWaitMs = 2000;
+        private const int MaxBatchSteps = 96;
+        private const int MaxBatchStepWaitMs = 2000;
+        private const int MaxBatchTotalWaitMs = 6000;
         private const long BatchButtonLeaseMs = 3000;
 
         private static bool GetBool(Dictionary<string, object> d, string k)
@@ -510,7 +510,7 @@ namespace AlKobri.Host
         // Bounded timed sequence: atomic ops plus "wait" and "mouse_button" steps,
         // executed with REAL delays between SendInput calls (timed gestures such as
         // press-hold-drag on web knobs, which an atomic SendInput burst cannot do).
-        // Total wait is capped under the 3s heartbeat timeout. Aborts on the first
+        // Total wait is capped well under the 20s transport keepalive. Aborts on the first
         // non-OK step and force-releases any button still held. One ACK for the batch.
         private InputExecutionResult ExecuteInputBatchLocked(
             Dictionary<string, object> cmd,
