@@ -495,14 +495,28 @@ namespace AlKobri.Host
 
         private bool ShowApprovalModal(bool isPairing, string label, string peerId, string sas)
         {
-            using (LocalApprovalDialog dlg = new LocalApprovalDialog(isPairing, label, peerId, sas))
+            // v4.0.1: audible alert while an approval request is waiting
+            System.Media.SystemSounds.Exclamation.Play();
+            System.Windows.Forms.Timer alertTimer = new System.Windows.Forms.Timer();
+            alertTimer.Interval = 2000;
+            alertTimer.Tick += delegate { System.Media.SystemSounds.Exclamation.Play(); };
+            alertTimer.Start();
+            try
             {
-                DialogResult res = dlg.ShowDialog(this);
-                if (isPairing && res == DialogResult.OK)
+                using (LocalApprovalDialog dlg = new LocalApprovalDialog(isPairing, label, peerId, sas))
                 {
-                    BeginInvoke((MethodInvoker)RefreshPairedList);
+                    DialogResult res = dlg.ShowDialog(this);
+                    if (isPairing && res == DialogResult.OK)
+                    {
+                        BeginInvoke((MethodInvoker)RefreshPairedList);
+                    }
+                    return res == DialogResult.OK;
                 }
-                return res == DialogResult.OK;
+            }
+            finally
+            {
+                alertTimer.Stop();
+                alertTimer.Dispose();
             }
         }
 

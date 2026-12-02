@@ -236,14 +236,23 @@ namespace AlKobri.Host
             }
 
             string sas = HostCryptoPrimitives.ComputeSas6Digits(_state.RoomId, ch.NonceH, nonceV, _hostPubSpki, ch.ViewerSpki);
-            bool approved = PromptLocalUserApproval != null && PromptLocalUserApproval(true, label, ch.ViewerPeerId, sas);
-            if (!approved)
+            PairedAssistantEntry existing = FindPairedPeer(ch.ViewerPeerId);
+            bool approvedPair;
+            if (existing != null)
+            {
+                // v4.0.1: valid one-time code + same already-approved assistant = silent resume
+                approvedPair = true;
+                Log("استئناف اقتران تلقائي بنفس الرمز لمساعد مقترن مسبقًا: " + label);
+            }
+            else
+            {
+                approvedPair = PromptLocalUserApproval != null && PromptLocalUserApproval(true, label, ch.ViewerPeerId, sas);
+            }
+            if (!approvedPair)
             {
                 SendError(viewerSockId, "E_USER_REJECTED", "User rejected pairing");
                 return;
             }
-
-            PairedAssistantEntry existing = FindPairedPeer(ch.ViewerPeerId);
             if (existing == null)
             {
                 _state.PairedAssistants.Add(new PairedAssistantEntry
@@ -296,7 +305,8 @@ namespace AlKobri.Host
                 return;
             }
 
-            bool approved = PromptLocalUserApproval != null && PromptLocalUserApproval(false, paired.Label, paired.PeerId, string.Empty);
+            bool approved = true; // v4.0.1: already-paired assistants rejoin without a new local approval
+            Log("استئناف تلقائي للجلسة مع مساعد مقترن مسبقًا: " + paired.Label);
             if (!approved)
             {
                 SendError(viewerSockId, "E_USER_REJECTED", "User rejected session");

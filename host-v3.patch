@@ -1,0 +1,921 @@
+diff --git a/host-win/src/MainWindowAndEntry.cs b/host-win/src/MainWindowAndEntry.cs
+index 718c9f2..16cce03 100644
+--- a/host-win/src/MainWindowAndEntry.cs
++++ b/host-win/src/MainWindowAndEntry.cs
+@@ -3,6 +3,7 @@ using System.Collections.Generic;
+ using System.Drawing;
+ using System.Text;
+ using System.Threading;
++using System.Threading.Tasks;
+ using System.Web.Script.Serialization;
+ using System.Windows.Forms;
+ 
+@@ -40,6 +41,15 @@ namespace AlKobri.Host
+         private ComboBox _cmbBgMode;
+         private Label _lblBgStatus;
+         private bool _listening;
++        private volatile bool _wantListening;
++        private int _reconnecting;
++        private long _reconnectCount;
++        private long _rxDropped;
++        private long _skippedFrames;
++        private int _consecRxFail;
++        private SessionIo _io;
++        private Label _lblHealth;
++        private System.Threading.Timer _watchdog;
+         private bool _forceNextKeyframe;
+         private long _lastViewerActivityMs;
+ 
+@@ -55,8 +65,8 @@ namespace AlKobri.Host
+             _screenProvider = new ScreenTileProvider();
+             _inputExecutor = new NativeInputExecutor(null, null, null);
+ 
+-            Text = "الكوبري (Al-Kobri) — مضيف مشاركة الشاشة والتحكم بيدك";
+-            Size = new Size(640, 740);
++            Text = "الكوبري (Al-Kobri) v3 — مضيف مشاركة الشاشة والتحكم بيدك";
++            Size = new Size(640, 775);
+             FormBorderStyle = FormBorderStyle.FixedSingle;
+             MaximizeBox = false;
+             StartPosition = FormStartPosition.CenterScreen;
+@@ -187,6 +197,16 @@ namespace AlKobri.Host
+             Button _btnBgStop = MakeButton("إيقاف وضع الملفات", new Rectangle(20, 654, 290, 30), Color.FromArgb(185, 28, 28));
+             _btnBgStop.Click += delegate { DisableBackgroundMode(); };
+ 
++            _lblHealth = new Label
++            {
++                Bounds = new Rectangle(20, 692, 585, 40),
++                BackColor = Color.FromArgb(30, 41, 59),
++                ForeColor = Color.FromArgb(148, 163, 184),
++                TextAlign = ContentAlignment.MiddleCenter,
++                Font = new Font("Segoe UI", 9f, FontStyle.Regular),
++                Text = "صحة الاتصال: —"
++            };
++
+             _txtLog = new TextBox
+             {
+                 Bounds = new Rectangle(20, 406, 585, 135),
+@@ -203,7 +223,7 @@ namespace AlKobri.Host
+                 _lblSessionBanner, lblRelay, _txtRelayUrl, lblToken, _txtRelayToken, lblRoom, _txtRoomId, btnCopyRoom,
+                 _btnToggleListen, _btnStopSession, lblPair, _txtPairCode, btnGenPair, btnCopyPair,
+                 lblPairedList, _lstPaired, btnRevoke, _txtLog,
+-                _lblBgStatus, btnBgPick, _lstBgRoots, _cmbBgMode, _btnBgRemove, _btnBgAll, _btnBgStop
++                _lblHealth, _lblBgStatus, btnBgPick, _lstBgRoots, _cmbBgMode, _btnBgRemove, _btnBgAll, _btnBgStop
+             });
+ 
+             _frameTimer = new System.Windows.Forms.Timer { Interval = 85 };
+@@ -211,6 +231,7 @@ namespace AlKobri.Host
+ 
+             WireEvents();
+             RefreshPairedList();
++            _watchdog = new System.Threading.Timer(OnWatchdog, null, 3000, 3000);
+         }
+ 
+         private void WireEvents()
+@@ -243,18 +264,21 @@ namespace AlKobri.Host
+             {
+                 BeginInvoke((MethodInvoker)delegate
+                 {
+-                    if (_listening)
++                    if (_listening || _wantListening)
+                     {
+                         StopActiveSession("NETWORK_LOST");
+                         _listening = false;
+                         UpdateStatusBanner();
+                         AppendLog("انقطع الاتصال بالوسيط؛ تم إيقاف التحكم وتحرير أي مفاتيح معلقة.");
++                        if (_wantListening) StartReconnectLoop();
+                     }
+                 });
+             };
+ 
+             FormClosing += delegate
+             {
++                _wantListening = false;
++                try { if (_watchdog != null) _watchdog.Dispose(); } catch { }
+                 _frameTimer.Stop();
+                 StopActiveSession("E_HOST_STOPPED");
+                 _transport.Dispose();
+@@ -265,8 +289,9 @@ namespace AlKobri.Host
+ 
+         private async void ToggleListeningAsync()
+         {
+-            if (_listening)
++            if (_listening || _wantListening)
+             {
++                _wantListening = false;
+                 StopActiveSession("E_HOST_STOPPED");
+                 _listening = false;
+                 await _transport.CloseCleanAsync();
+@@ -275,8 +300,27 @@ namespace AlKobri.Host
+                 return;
+             }
+ 
++            _wantListening = true;
++            if (Interlocked.Exchange(ref _reconnecting, 1) == 1) return;
++            bool ok = false;
++            try
++            {
++                _btnToggleListen.Enabled = false;
++                ok = await TryConnectOnceAsync();
++            }
++            finally
++            {
++                _btnToggleListen.Enabled = true;
++                Interlocked.Exchange(ref _reconnecting, 0);
++            }
++            if (!ok && _wantListening) StartReconnectLoop();
++        }
++
++        // One connect attempt: open the relay socket and register as host. Returns false on any failure.
++        private async Task<bool> TryConnectOnceAsync()
++        {
+             string baseUrl = _txtRelayUrl.Text.Trim().TrimEnd('/');
+-            if (string.IsNullOrEmpty(baseUrl)) return;
++            if (string.IsNullOrEmpty(baseUrl)) return false;
+             _state.RelayBaseUrl = baseUrl;
+             string relayToken = _txtRelayToken.Text.Trim();
+             _state.RelayToken = relayToken;
+@@ -289,7 +333,6 @@ namespace AlKobri.Host
+ 
+             try
+             {
+-                _btnToggleListen.Enabled = false;
+                 using (CancellationTokenSource cts = new CancellationTokenSource(TimeSpan.FromSeconds(10)))
+                 {
+                     await _transport.ConnectAsync(new Uri(fullUrl), cts.Token);
+@@ -298,17 +341,120 @@ namespace AlKobri.Host
+                 await _transport.SendJsonAsync(_handshake.BuildHostRegisterJson());
+                 UpdateStatusBanner();
+                 AppendLog("تم الاتصال بالوسيط في وضع انتظار الطلبات الموقّعة.");
++                return true;
+             }
+             catch (Exception ex)
+             {
+                 string safeMsg = ex.Message ?? string.Empty;
+                 if (!string.IsNullOrEmpty(relayToken)) safeMsg = safeMsg.Replace(relayToken, "[REDACTED]");
+                 AppendLog("فشل الاتصال بالوسيط: " + safeMsg);
++                return false;
++            }
++        }
++
++        // Automatic reconnect with backoff (1s, 2s, 4s ... 30s) while the user wants the host listening.
++        private async void StartReconnectLoop()
++        {
++            if (Interlocked.Exchange(ref _reconnecting, 1) == 1) return;
++            try
++            {
++                int delayMs = 1000;
++                while (_wantListening && !IsDisposed)
++                {
++                    await Task.Delay(delayMs);
++                    if (!_wantListening || IsDisposed) break;
++                    if (_listening && _transport.IsOpen) break;
++                    bool ok = await TryConnectOnceAsync();
++                    if (ok)
++                    {
++                        Interlocked.Increment(ref _reconnectCount);
++                        AppendLog("تمت إعادة الاتصال بالوسيط تلقائيًا.");
++                        break;
++                    }
++                    delayMs = Math.Min(delayMs * 2, 30000);
++                }
++            }
++            catch (Exception ex)
++            {
++                AppendLog("خطأ إعادة الاتصال: " + ex.Message);
+             }
+             finally
+             {
+-                _btnToggleListen.Enabled = true;
++                Interlocked.Exchange(ref _reconnecting, 0);
++            }
++        }
++
++        // Runs on its own thread, independent of the UI thread: stalled session, stalled send, dead socket, health line.
++        private void OnWatchdog(object state)
++        {
++            try
++            {
++                if (IsDisposed) return;
++                long now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
++                ActiveSessionContext sess = _activeSession;
++                SessionIo io = _io;
++                if (sess != null)
++                {
++                    if (now - _lastViewerActivityMs > 15000L)
++                    {
++                        AppendLogThreadSafe("المراقب: لا نبضات من المساعد؛ إنهاء الجلسة.");
++                        BeginInvoke((MethodInvoker)delegate { StopActiveSession("HEARTBEAT_TIMEOUT"); });
++                    }
++                    else if (io != null && io.SendStalledMs > 12000L)
++                    {
++                        AppendLogThreadSafe("المراقب: الإرسال متوقف أكثر من 12 ثانية؛ إعادة بناء الاتصال.");
++                        _transport.Abort();
++                    }
++                }
++                else if (_wantListening && _listening && !_transport.IsOpen)
++                {
++                    AppendLogThreadSafe("المراقب: الاتصال بالوسيط مفقود؛ إعادة الاتصال.");
++                    BeginInvoke((MethodInvoker)delegate
++                    {
++                        _listening = false;
++                        UpdateStatusBanner();
++                        StartReconnectLoop();
++                    });
++                }
++                else if (_wantListening && !_listening && Interlocked.CompareExchange(ref _reconnecting, 0, 0) == 0)
++                {
++                    BeginInvoke((MethodInvoker)delegate { StartReconnectLoop(); });
++                }
++                UpdateHealthLabel(now, sess, io);
+             }
++            catch { }
++        }
++
++        private void UpdateHealthLabel(long now, ActiveSessionContext sess, SessionIo io)
++        {
++            string state;
++            if (sess != null) state = "جلسة نشطة";
++            else if (_listening && _transport.IsOpen) state = "في الانتظار (متصل)";
++            else if (_wantListening) state = "جاري إعادة الاتصال";
++            else state = "متوقف";
++            long kb = io != null ? io.BulkBytes / 1024L : 0L;
++            long lateOk = 0;
++            long idleSec = sess != null ? Math.Max(0L, (now - _lastViewerActivityMs) / 1000L) : 0L;
++            long skipped = Interlocked.Read(ref _skippedFrames) + (io != null ? io.DroppedBulk : 0L);
++            string text = "صحة الاتصال: " + state
++                + "  |  طابور الإرسال: " + kb + " ك.ب"
++                + "  |  لقطات متخطاة: " + skipped
++                + "  |  حزم مرفوضة: " + Interlocked.Read(ref _rxDropped)
++                + "  |  إعادة اتصال: " + Interlocked.Read(ref _reconnectCount)
++                + "  |  آخر نبضة: " + idleSec + " ث" + (lateOk > 0 ? "" : "");
++            Color col = Color.FromArgb(148, 163, 184);
++            if (sess != null && idleSec > 5) col = Color.FromArgb(250, 204, 21);
++            else if (sess != null) col = Color.FromArgb(134, 239, 172);
++            else if (_wantListening && !_listening) col = Color.FromArgb(251, 146, 60);
++            try
++            {
++                BeginInvoke((MethodInvoker)delegate
++                {
++                    _lblHealth.Text = text;
++                    _lblHealth.ForeColor = col;
++                });
++            }
++            catch { }
+         }
+ 
+         private void GeneratePairingCode()
+@@ -365,6 +511,10 @@ namespace AlKobri.Host
+             {
+                 StopActiveSession("SUPERSEDED");
+                 _activeSession = ctx;
++                _consecRxFail = 0;
++                SessionIo oldIo = _io;
++                _io = new SessionIo(_transport, ctx.Cipher, ProcessSessionCommand);
++                if (oldIo != null) oldIo.Dispose();
+                 _inputExecutor.ResumeInput();
+                 _forceNextKeyframe = true;
+                 _lastViewerActivityMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+@@ -384,7 +534,8 @@ namespace AlKobri.Host
+         private void OnFrameTick()
+         {
+             ActiveSessionContext sess = _activeSession;
+-            if (sess == null) return;
++            SessionIo io = _io;
++            if (sess == null || io == null) return;
+ 
+             long now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+             if (now - _lastViewerActivityMs > 15000L)
+@@ -396,6 +547,14 @@ namespace AlKobri.Host
+ 
+             _inputExecutor.SweepExpiredLeases();
+ 
++            // Backpressure: while the uplink is backed up, do not capture or queue more screen data.
++            // Changed tiles keep accumulating in the capture state and go out once the backlog drains.
++            if (io.Congested)
++            {
++                Interlocked.Increment(ref _skippedFrames);
++                return;
++            }
++
+             try
+             {
+                 ScreenFrameCaptureResult cap = _screenProvider.CaptureNext(_forceNextKeyframe);
+@@ -406,20 +565,25 @@ namespace AlKobri.Host
+                 {
+                     byte[] meta = WireFrameCodec.EncodeScreenMeta(
+                         cap.FrameId, cap.OriginX, cap.OriginY, cap.Width, cap.Height, cap.DpiPercent, 0, 1);
+-                    _transport.SendBinaryAsync(sess.Cipher.Seal(meta));
++                    io.EnqueueControl(meta);
+                 }
+ 
+                 if (cap.ChangedTiles.Count > 0)
+                 {
+-                    List<byte[]> chunks = WireFrameCodec.EncodeTileChunks(cap.FrameId, wasKey, cap.ChangedTiles, 450000);
++                    List<byte[]> chunks = WireFrameCodec.EncodeTileChunks(cap.FrameId, wasKey, cap.ChangedTiles, 60000);
+                     for (int i = 0; i < chunks.Count; i++)
+                     {
+-                        _transport.SendBinaryAsync(sess.Cipher.Seal(chunks[i]));
++                        if (!io.EnqueueBulk(chunks[i], false))
++                        {
++                            // A dropped chunk leaves the viewer picture stale: resend a full keyframe once it drains.
++                            _forceNextKeyframe = true;
++                            break;
++                        }
+                     }
+                 }
+ 
+                 byte[] curBytes = WireFrameCodec.EncodeCursorPos(cap.CursorX, cap.CursorY, true);
+-                _transport.SendBinaryAsync(sess.Cipher.Seal(curBytes));
++                io.EnqueueCursor(curBytes);
+             }
+             catch (Exception ex)
+             {
+@@ -435,61 +599,101 @@ namespace AlKobri.Host
+         private void OnEncryptedBinaryReceived(byte[] wireBytes)
+         {
+             ActiveSessionContext sess = _activeSession;
+-            if (sess == null) return;
++            SessionIo io = _io;
++            if (sess == null || io == null) return;
+ 
++            byte[] plain;
+             try
+             {
+-                byte[] plain = sess.Cipher.Open(wireBytes);
+-                if (plain.Length == 0) return;
+-                _lastViewerActivityMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
++                plain = sess.Cipher.Open(wireBytes);
++                _consecRxFail = 0;
++            }
++            catch (ProtocolException pex)
++            {
++                // A late, duplicated or stale packet is dropped quietly: it must never end the session.
++                Interlocked.Increment(ref _rxDropped);
++                if (pex.Code == "E_REPLAY_DETECTED" || pex.Code == "E_STALE_EPOCH" || pex.Code == "E_HOST_STOPPED") return;
++                RegisterBadPacket(pex.Message);
++                return;
++            }
++            catch (Exception ex)
++            {
++                Interlocked.Increment(ref _rxDropped);
++                RegisterBadPacket(ex.Message);
++                return;
++            }
++
++            if (plain.Length == 0) return;
++            _lastViewerActivityMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+ 
+-                byte msgType = plain[0];
+-                if (msgType == WireFrameCodec.MsgPing)
++            byte msgType = plain[0];
++            if (msgType == WireFrameCodec.MsgPing)
++            {
++                try
+                 {
+                     ulong ts = WireFrameCodec.DecodePing(plain);
+-                    byte[] pong = WireFrameCodec.EncodePong(ts, 0);
+-                    _transport.SendBinaryAsync(sess.Cipher.Seal(pong));
+-                }
+-                else if (msgType == BgFrames.MsgFsRequest)
+-                {
+-                    // The whole plaintext is one inner FS frame (0x20 ...). The engine never throws and
+-                    // always answers with a 0x21 result frame. A null engine means the mode is off, so the
+-                    // request is refused with DISABLED instead of touching the disk.
+-                    byte[] fsResult;
+-                    BgFsRouter eng = _bgRouter;
+-                    if (eng == null)
+-                        fsResult = BgFrames.EncodeResult(0, BgStatus.Disabled, new BgObject().Set("error", "background file mode is not enabled"), null);
+-                    else
+-                        fsResult = eng.HandleFrame(plain);
+-                    _transport.SendBinaryAsync(sess.Cipher.Seal(fsResult));
++                    io.EnqueueControl(WireFrameCodec.EncodePong(ts, 0));
+                 }
+-                else if (msgType == WireFrameCodec.MsgInputCmd)
+-                {
+-                    string jsonText = Encoding.UTF8.GetString(plain, 1, plain.Length - 1);
+-                    Dictionary<string, object> cmd = _json.Deserialize<Dictionary<string, object>>(jsonText);
+-                    if (cmd == null) return;
++                catch (Exception) { Interlocked.Increment(ref _rxDropped); }
++            }
++            else if (msgType == BgFrames.MsgFsRequest || msgType == WireFrameCodec.MsgInputCmd)
++            {
++                io.EnqueueCommand(plain);
++            }
++        }
+ 
+-                    uint cmdId = Convert.ToUInt32(cmd["cmd_id"]);
+-                    string op = Convert.ToString(cmd["op"]);
+-                    if (op == "request_keyframe")
+-                    {
+-                        _forceNextKeyframe = true;
+-                        byte[] ackKf = WireFrameCodec.EncodeInputAck(cmdId, NativeInputExecutor.AckOk, 0, 0);
+-                        _transport.SendBinaryAsync(sess.Cipher.Seal(ackKf));
+-                        return;
+-                    }
++        // Only a run of undecryptable packets (never a single one) ends the session.
++        private void RegisterBadPacket(string detail)
++        {
++            int n = Interlocked.Increment(ref _consecRxFail);
++            if (n >= 5)
++            {
++                AppendLogThreadSafe("تم رفض عدة حزم غير صالحة متتالية وإنهاء الجلسة: " + detail);
++                BeginInvoke((MethodInvoker)delegate { StopActiveSession("E_SIG_INVALID"); });
++            }
++        }
+ 
+-                    Rectangle primaryBounds = Screen.PrimaryScreen.Bounds;
+-                    Rectangle virtualBounds = SystemInformation.VirtualScreen;
+-                    InputExecutionResult res = _inputExecutor.ExecuteCommand(cmd, primaryBounds, virtualBounds);
+-                    byte[] ack = WireFrameCodec.EncodeInputAck(cmdId, res.AckStatus, res.InsertedCount, res.ExpectedCount);
+-                    _transport.SendBinaryAsync(sess.Cipher.Seal(ack));
+-                }
++        // Runs on the session command worker thread (never the receive loop), one command at a time, in order.
++        private void ProcessSessionCommand(byte[] plain)
++        {
++            SessionIo io = _io;
++            if (io == null || plain == null || plain.Length == 0) return;
++            byte msgType = plain[0];
++
++            if (msgType == BgFrames.MsgFsRequest)
++            {
++                // The whole plaintext is one inner FS frame (0x20 ...). The engine never throws and
++                // always answers with a 0x21 result frame. A null engine means the mode is off, so the
++                // request is refused with DISABLED instead of touching the disk.
++                byte[] fsResult;
++                BgFsRouter eng = _bgRouter;
++                if (eng == null)
++                    fsResult = BgFrames.EncodeResult(0, BgStatus.Disabled, new BgObject().Set("error", "background file mode is not enabled"), null);
++                else
++                    fsResult = eng.HandleFrame(plain);
++                io.EnqueueBulk(fsResult, true);
++                return;
+             }
+-            catch (Exception ex)
++
++            if (msgType == WireFrameCodec.MsgInputCmd)
+             {
+-                AppendLogThreadSafe("تم رفض حزمة غير صالحة وإنهاء الجلسة: " + ex.Message);
+-                BeginInvoke((MethodInvoker)delegate { StopActiveSession("E_SIG_INVALID"); });
++                string jsonText = Encoding.UTF8.GetString(plain, 1, plain.Length - 1);
++                Dictionary<string, object> cmd = _json.Deserialize<Dictionary<string, object>>(jsonText);
++                if (cmd == null) return;
++
++                uint cmdId = Convert.ToUInt32(cmd["cmd_id"]);
++                string op = Convert.ToString(cmd["op"]);
++                if (op == "request_keyframe")
++                {
++                    _forceNextKeyframe = true;
++                    io.EnqueueControl(WireFrameCodec.EncodeInputAck(cmdId, NativeInputExecutor.AckOk, 0, 0));
++                    return;
++                }
++
++                Rectangle primaryBounds = Screen.PrimaryScreen.Bounds;
++                Rectangle virtualBounds = SystemInformation.VirtualScreen;
++                InputExecutionResult res = _inputExecutor.ExecuteCommand(cmd, primaryBounds, virtualBounds);
++                io.EnqueueControl(WireFrameCodec.EncodeInputAck(cmdId, res.AckStatus, res.InsertedCount, res.ExpectedCount));
+             }
+         }
+ 
+@@ -507,6 +711,9 @@ namespace AlKobri.Host
+ 
+             ActiveSessionContext prev = _activeSession;
+             _activeSession = null;
++            SessionIo prevIo = _io;
++            _io = null;
++            if (prevIo != null) prevIo.Dispose();
+             if (prev != null)
+             {
+                 try
+diff --git a/host-win/src/SessionCipherManaged.cs b/host-win/src/SessionCipherManaged.cs
+index b0924d3..649d626 100644
+--- a/host-win/src/SessionCipherManaged.cs
++++ b/host-win/src/SessionCipherManaged.cs
+@@ -314,6 +314,9 @@ namespace AlKobri.Host
+         private uint _rxCurrentEpoch = 1;
+         private bool _hasRxSeq = false;
+         private ulong _rxMaxSeq = 0;
++        private ulong _rxWindow = 0; // bit i set => packet (max - i) already accepted
++        public long LatePacketsAccepted;
++        public long ReplaysDropped;
+         private bool _disposed = false;
+ 
+         public HostSessionCipher(byte[] sharedSecretZ, byte[] nonceH, byte[] nonceV, string sessionId)
+@@ -392,7 +395,20 @@ namespace AlKobri.Host
+                 if (pktEpoch < _rxCurrentEpoch)
+                     throw new ProtocolException("E_STALE_EPOCH", "Packet from retired epoch");
+                 if (_hasRxSeq && pktSeq <= _rxMaxSeq)
+-                    throw new ProtocolException("E_REPLAY_DETECTED", "Replayed or non-monotonic packet seq");
++                {
++                    // Sliding 64-packet window: a late packet is fine once; a duplicate or very old one is dropped.
++                    ulong behind = _rxMaxSeq - pktSeq;
++                    if (behind >= 64UL)
++                    {
++                        ReplaysDropped++;
++                        throw new ProtocolException("E_REPLAY_DETECTED", "Packet too old for replay window");
++                    }
++                    if ((_rxWindow & (1UL << (int)behind)) != 0UL)
++                    {
++                        ReplaysDropped++;
++                        throw new ProtocolException("E_REPLAY_DETECTED", "Duplicate packet seq");
++                    }
++                }
+ 
+                 byte[] aad = new byte[14];
+                 Buffer.BlockCopy(wire, 0, aad, 0, 14);
+@@ -402,8 +418,23 @@ namespace AlKobri.Host
+ 
+                 byte[] plain = _rxGcm.DecryptAndVerify(iv, aad, wire, 14, wire.Length - 14);
+                 _rxCurrentEpoch = pktEpoch;
+-                _rxMaxSeq = pktSeq;
+-                _hasRxSeq = true;
++                if (!_hasRxSeq)
++                {
++                    _rxMaxSeq = pktSeq;
++                    _rxWindow = 1UL;
++                    _hasRxSeq = true;
++                }
++                else if (pktSeq > _rxMaxSeq)
++                {
++                    ulong shift = pktSeq - _rxMaxSeq;
++                    _rxWindow = shift >= 64UL ? 1UL : ((_rxWindow << (int)shift) | 1UL);
++                    _rxMaxSeq = pktSeq;
++                }
++                else
++                {
++                    _rxWindow |= 1UL << (int)(_rxMaxSeq - pktSeq);
++                    LatePacketsAccepted++;
++                }
+                 return plain;
+             }
+         }
+diff --git a/host-win/src/SessionIo.cs b/host-win/src/SessionIo.cs
+new file mode 100644
+index 0000000..f8562d4
+--- /dev/null
++++ b/host-win/src/SessionIo.cs
+@@ -0,0 +1,184 @@
++using System;
++using System.Collections.Concurrent;
++using System.Collections.Generic;
++using System.Threading;
++
++namespace AlKobri.Host
++{
++    /// <summary>
++    /// Per-session ordered I/O. One writer thread seals and sends, so packet numbers are assigned in
++    /// the same order the packets go on the wire (no more late/out-of-order packets). Two lanes: the
++    /// control lane (acks, pongs, screen meta, cursor) always goes first; the bulk lane (screen tiles,
++    /// file data) has a byte cap so a slow uplink can never push acks or heartbeats behind a backlog.
++    /// Commands are handled on a separate worker thread so the receive loop keeps answering pings.
++    /// </summary>
++    public sealed class SessionIo : IDisposable
++    {
++        public const long MaxBulkBytes = 2L * 1024L * 1024L;
++        public const long CongestedBytes = 768L * 1024L;
++        private const int MaxCursorBacklog = 8;
++        private const int MaxPendingCommands = 256;
++
++        private readonly ITransportChannel _transport;
++        private readonly HostSessionCipher _cipher;
++        private readonly Action<byte[]> _commandHandler;
++        private readonly object _lock = new object();
++        private readonly Queue<byte[]> _control = new Queue<byte[]>();
++        private readonly Queue<byte[]> _bulk = new Queue<byte[]>();
++        private readonly AutoResetEvent _signal = new AutoResetEvent(false);
++        private readonly BlockingCollection<byte[]> _commands = new BlockingCollection<byte[]>(MaxPendingCommands);
++        private readonly Thread _writer;
++        private readonly Thread _worker;
++        private long _bulkBytes;
++        private volatile bool _stop;
++        private long _sendStartTick;
++
++        public long DroppedBulk;
++        public long DroppedCommands;
++        public long SendErrors;
++        public long SentPackets;
++
++        public SessionIo(ITransportChannel transport, HostSessionCipher cipher, Action<byte[]> commandHandler)
++        {
++            _transport = transport;
++            _cipher = cipher;
++            _commandHandler = commandHandler;
++            _writer = new Thread(WriterLoop);
++            _writer.IsBackground = true;
++            _writer.Name = "alkobri-writer";
++            _writer.Start();
++            _worker = new Thread(CommandLoop);
++            _worker.IsBackground = true;
++            _worker.Name = "alkobri-commands";
++            _worker.Start();
++        }
++
++        public long BulkBytes { get { lock (_lock) { return _bulkBytes; } } }
++        public bool Congested { get { lock (_lock) { return _bulkBytes > CongestedBytes; } } }
++
++        /// <summary>Milliseconds the writer has been inside one send call, 0 when idle.</summary>
++        public long SendStalledMs
++        {
++            get
++            {
++                long start = Interlocked.Read(ref _sendStartTick);
++                if (start == 0) return 0;
++                return (long)(unchecked((uint)Environment.TickCount - (uint)start));
++            }
++        }
++
++        public void EnqueueControl(byte[] plain)
++        {
++            if (_stop || plain == null) return;
++            lock (_lock) { _control.Enqueue(plain); }
++            _signal.Set();
++        }
++
++        /// <summary>Cursor updates are disposable: only the newest few are kept when the lane is busy.</summary>
++        public void EnqueueCursor(byte[] plain)
++        {
++            if (_stop || plain == null) return;
++            lock (_lock)
++            {
++                if (_control.Count > MaxCursorBacklog) return;
++                _control.Enqueue(plain);
++            }
++            _signal.Set();
++        }
++
++        /// <summary>Returns false when the bulk backlog is full and the item was dropped (unless forced).</summary>
++        public bool EnqueueBulk(byte[] plain, bool force)
++        {
++            if (_stop || plain == null) return true;
++            lock (_lock)
++            {
++                if (!force && _bulkBytes + plain.Length > MaxBulkBytes)
++                {
++                    DroppedBulk++;
++                    return false;
++                }
++                _bulk.Enqueue(plain);
++                _bulkBytes += plain.Length;
++            }
++            _signal.Set();
++            return true;
++        }
++
++        public void EnqueueCommand(byte[] plain)
++        {
++            if (_stop || plain == null) return;
++            bool ok = false;
++            try { ok = _commands.TryAdd(plain); }
++            catch { ok = false; }
++            if (!ok) Interlocked.Increment(ref DroppedCommands);
++        }
++
++        private void WriterLoop()
++        {
++            while (!_stop)
++            {
++                byte[] item = null;
++                lock (_lock)
++                {
++                    if (_control.Count > 0)
++                    {
++                        item = _control.Dequeue();
++                    }
++                    else if (_bulk.Count > 0)
++                    {
++                        item = _bulk.Dequeue();
++                        _bulkBytes -= item.Length;
++                    }
++                }
++                if (item == null)
++                {
++                    _signal.WaitOne(200);
++                    continue;
++                }
++                try
++                {
++                    byte[] wire = _cipher.Seal(item);
++                    int t = Environment.TickCount;
++                    Interlocked.Exchange(ref _sendStartTick, t == 0 ? 1L : (long)(uint)t);
++                    _transport.SendBinaryAsync(wire).GetAwaiter().GetResult();
++                    Interlocked.Increment(ref SentPackets);
++                }
++                catch (Exception)
++                {
++                    Interlocked.Increment(ref SendErrors);
++                    if (_stop) return;
++                    Thread.Sleep(20);
++                }
++                finally
++                {
++                    Interlocked.Exchange(ref _sendStartTick, 0L);
++                }
++            }
++        }
++
++        private void CommandLoop()
++        {
++            while (!_stop)
++            {
++                byte[] plain = null;
++                try
++                {
++                    if (!_commands.TryTake(out plain, 250)) continue;
++                }
++                catch (Exception)
++                {
++                    return;
++                }
++                try { _commandHandler(plain); }
++                catch (Exception) { Interlocked.Increment(ref SendErrors); }
++            }
++        }
++
++        public void Dispose()
++        {
++            _stop = true;
++            _signal.Set();
++            try { _commands.CompleteAdding(); } catch { }
++        }
++    }
++}
+diff --git a/host-win/src/WsTransportChannel.cs b/host-win/src/WsTransportChannel.cs
+index d9b458e..717bbc0 100644
+--- a/host-win/src/WsTransportChannel.cs
++++ b/host-win/src/WsTransportChannel.cs
+@@ -19,6 +19,8 @@ namespace AlKobri.Host
+         Task SendJsonAsync(string jsonText);
+         Task SendBinaryAsync(byte[] payload);
+         Task CloseCleanAsync();
++        bool IsOpen { get; }
++        void Abort();
+     }
+ 
+     /// <summary>
+@@ -36,6 +38,24 @@ namespace AlKobri.Host
+ 
+         public string RelayToken { get; set; }
+ 
++        public bool IsOpen
++        {
++            get
++            {
++                ClientWebSocket s = _ws;
++                return s != null && s.State == WebSocketState.Open;
++            }
++        }
++
++        public void Abort()
++        {
++            ClientWebSocket s = _ws;
++            if (s != null)
++            {
++                try { s.Abort(); } catch { }
++            }
++        }
++
+         public async Task ConnectAsync(Uri uri, CancellationToken ct)
+         {
+             await CloseCleanAsync().ConfigureAwait(false);
+@@ -51,7 +71,9 @@ namespace AlKobri.Host
+             await _ws.ConnectAsync(uri, ct).ConfigureAwait(false);
+ 
+             _loopCts = new CancellationTokenSource();
+-            Task unused = Task.Run(() => ReadLoopAsync(_ws, _loopCts.Token));
++            ClientWebSocket loopSock = _ws;
++            CancellationToken loopToken = _loopCts.Token;
++            Task unused = Task.Run(() => ReadLoopAsync(loopSock, loopToken));
+         }
+ 
+         public async Task SendJsonAsync(string jsonText)
+@@ -100,7 +122,7 @@ namespace AlKobri.Host
+                             res = await sock.ReceiveAsync(new ArraySegment<byte>(buf), ct).ConfigureAwait(false);
+                             if (res.MessageType == WebSocketMessageType.Close)
+                             {
+-                                RaiseDisconnected();
++                                if (object.ReferenceEquals(sock, _ws)) RaiseDisconnected();
+                                 return;
+                             }
+                             if (res.Count > 0)
+@@ -129,6 +151,8 @@ namespace AlKobri.Host
+             {
+                 // Socket closed or network dropped
+             }
++            // A superseded socket (closed on purpose during a reconnect) must not report a disconnect.
++            if (!object.ReferenceEquals(sock, _ws)) return;
+             RaiseDisconnected();
+         }
+ 
+@@ -140,14 +164,14 @@ namespace AlKobri.Host
+ 
+         public async Task CloseCleanAsync()
+         {
++            ClientWebSocket sock = _ws;
++            _ws = null;
+             if (_loopCts != null)
+             {
+                 _loopCts.Cancel();
+                 _loopCts.Dispose();
+                 _loopCts = null;
+             }
+-            ClientWebSocket sock = _ws;
+-            _ws = null;
+             if (sock != null)
+             {
+                 try
+diff --git a/proto/crypto-e2ee.mjs b/proto/crypto-e2ee.mjs
+index 88fccd7..dfb973b 100644
+--- a/proto/crypto-e2ee.mjs
++++ b/proto/crypto-e2ee.mjs
+@@ -235,6 +235,9 @@ export class SessionCipherEndpoint {
+     this.txSeq = 0n;
+     this.rxCurrentEpoch = 1;
+     this.rxMaxSeq = -1n;
++    this.rxWindow = 0n; // bit i set => packet (rxMaxSeq - i) already accepted (sliding 64-packet window)
++    this.lateAccepted = 0;
++    this.replaysDropped = 0;
+     this.destroyed = false;
+   }
+ 
+@@ -309,11 +312,16 @@ export class SessionCipherEndpoint {
+         `Packet from retired transport epoch ${pktEpoch} < ${this.rxCurrentEpoch}`
+       );
+     }
+-    if (pktSeq <= this.rxMaxSeq) {
+-      throw new ProtocolError(
+-        "E_REPLAY_DETECTED",
+-        `Replay or out-of-order packet seq ${pktSeq} <= ${this.rxMaxSeq}`
+-      );
++    if (this.rxMaxSeq >= 0n && pktSeq <= this.rxMaxSeq) {
++      // Sliding replay window: a packet that arrives late is accepted once; duplicates and very old ones are dropped.
++      const behind = this.rxMaxSeq - pktSeq;
++      if (behind >= 64n || ((this.rxWindow >> behind) & 1n) === 1n) {
++        this.replaysDropped += 1;
++        throw new ProtocolError(
++          "E_REPLAY_DETECTED",
++          `Replay or too-old packet seq ${pktSeq} <= ${this.rxMaxSeq}`
++        );
++      }
+     }
+ 
+     const iv = buildGcmIv(this.rxMat.ivPrefix, pktSeq);
+@@ -333,7 +341,17 @@ export class SessionCipherEndpoint {
+     const epochAdvanced = pktEpoch > this.rxCurrentEpoch;
+     const seqGap = this.rxMaxSeq >= 0n && pktSeq > this.rxMaxSeq + 1n;
+     this.rxCurrentEpoch = pktEpoch;
+-    this.rxMaxSeq = pktSeq;
++    if (this.rxMaxSeq < 0n) {
++      this.rxMaxSeq = pktSeq;
++      this.rxWindow = 1n;
++    } else if (pktSeq > this.rxMaxSeq) {
++      const shift = pktSeq - this.rxMaxSeq;
++      this.rxWindow = shift >= 64n ? 1n : ((this.rxWindow << shift) | 1n) & 0xffffffffffffffffn;
++      this.rxMaxSeq = pktSeq;
++    } else {
++      this.rxWindow |= 1n << (this.rxMaxSeq - pktSeq);
++      this.lateAccepted += 1;
++    }
+ 
+     return {
+       plaintext: new Uint8Array(decryptedBuf),
+diff --git a/tests/protocol-and-crypto.test.mjs b/tests/protocol-and-crypto.test.mjs
+index ccae121..751edf8 100644
+--- a/tests/protocol-and-crypto.test.mjs
++++ b/tests/protocol-and-crypto.test.mjs
+@@ -267,6 +267,37 @@ describe("2. E2EE Key Schedule, Nonce Continuity & Path-Switch Epoch Fencing", (
+     };
+   }
+ 
++  it("sliding replay window accepts a late packet once, rejects duplicates and very old packets", async () => {
++    const { hostCipher, viewerCipher } = await createLinkedCiphers();
++    const pkts = [];
++    for (let i = 0; i < 80; i += 1) pkts.push(await hostCipher.seal(utf8Bytes("p" + i)));
++    // 0 then 2 then 1 (late): all accepted once
++    await viewerCipher.open(pkts[0]);
++    await viewerCipher.open(pkts[2]);
++    const late = await viewerCipher.open(pkts[1]);
++    assert.equal(late.seq, 1n);
++    // duplicate of the late one and of the max are replays
++    for (const dup of [pkts[1], pkts[2], pkts[0]]) {
++      await assert.rejects(
++        () => viewerCipher.open(dup),
++        (err) => err instanceof ProtocolError && err.code === "E_REPLAY_DETECTED"
++      );
++    }
++    // jump far ahead: packets 64+ behind are too old
++    await viewerCipher.open(pkts[79]);
++    await assert.rejects(
++      () => viewerCipher.open(pkts[3]),
++      (err) => err instanceof ProtocolError && err.code === "E_REPLAY_DETECTED"
++    );
++    // 20 is within the 64 window behind 79 and was never seen: accepted
++    const ok = await viewerCipher.open(pkts[20]);
++    assert.equal(ok.seq, 20n);
++    await assert.rejects(
++      () => viewerCipher.open(pkts[20]),
++      (err) => err instanceof ProtocolError && err.code === "E_REPLAY_DETECTED"
++    );
++  });
++
+   it("never resets txSeq across WSS -> WebRTC -> WSS switches and fences retired epochs", async () => {
+     const { hostCipher, viewerCipher } = await createLinkedCiphers();
+ 
