@@ -1,6 +1,8 @@
 name: host-v4
 on:
   workflow_dispatch:
+  push:
+    branches: [v4-build]
 
 jobs:
   build-host:
