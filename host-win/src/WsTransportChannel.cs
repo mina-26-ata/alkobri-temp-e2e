@@ -19,6 +19,8 @@ namespace AlKobri.Host
         Task SendJsonAsync(string jsonText);
         Task SendBinaryAsync(byte[] payload);
         Task CloseCleanAsync();
+        bool IsOpen { get; }
+        void Abort();
     }
 
     /// <summary>
@@ -36,6 +38,24 @@ namespace AlKobri.Host
 
         public string RelayToken { get; set; }
 
+        public bool IsOpen
+        {
+            get
+            {
+                ClientWebSocket s = _ws;
+                return s != null && s.State == WebSocketState.Open;
+            }
+        }
+
+        public void Abort()
+        {
+            ClientWebSocket s = _ws;
+            if (s != null)
+            {
+                try { s.Abort(); } catch { }
+            }
+        }
+
         public async Task ConnectAsync(Uri uri, CancellationToken ct)
         {
             await CloseCleanAsync().ConfigureAwait(false);
@@ -51,7 +71,9 @@ namespace AlKobri.Host
             await _ws.ConnectAsync(uri, ct).ConfigureAwait(false);
 
             _loopCts = new CancellationTokenSource();
-            Task unused = Task.Run(() => ReadLoopAsync(_ws, _loopCts.Token));
+            ClientWebSocket loopSock = _ws;
+            CancellationToken loopToken = _loopCts.Token;
+            Task unused = Task.Run(() => ReadLoopAsync(loopSock, loopToken));
         }
 
         public async Task SendJsonAsync(string jsonText)
@@ -100,7 +122,7 @@ namespace AlKobri.Host
                             res = await sock.ReceiveAsync(new ArraySegment<byte>(buf), ct).ConfigureAwait(false);
                             if (res.MessageType == WebSocketMessageType.Close)
                             {
-                                RaiseDisconnected();
+                                if (object.ReferenceEquals(sock, _ws)) RaiseDisconnected();
                                 return;
                             }
                             if (res.Count > 0)
@@ -129,6 +151,8 @@ namespace AlKobri.Host
             {
                 // Socket closed or network dropped
             }
+            // A superseded socket (closed on purpose during a reconnect) must not report a disconnect.
+            if (!object.ReferenceEquals(sock, _ws)) return;
             RaiseDisconnected();
         }
 
@@ -140,14 +164,14 @@ namespace AlKobri.Host
 
         public async Task CloseCleanAsync()
         {
+            ClientWebSocket sock = _ws;
+            _ws = null;
             if (_loopCts != null)
             {
                 _loopCts.Cancel();
                 _loopCts.Dispose();
                 _loopCts = null;
             }
-            ClientWebSocket sock = _ws;
-            _ws = null;
             if (sock != null)
             {
                 try

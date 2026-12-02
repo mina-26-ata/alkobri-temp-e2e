@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Drawing;
 using System.Text;
 using System.Threading;
+using System.Threading.Tasks;
 using System.Web.Script.Serialization;
 using System.Windows.Forms;
 
@@ -31,7 +32,24 @@ namespace AlKobri.Host
 
         private ActiveSessionBannerForm _floatingBanner;
         private ActiveSessionContext _activeSession;
+        // Background file mode (bounded file jobs over frames 0x20/0x21). Null means disabled;
+        // enabling it is a separate explicit step: session approved AND the user picks the allowed folder
+        // AND chooses read-only or writes-enabled. Example:
+        //   _bgFsEngine = new BgFsEngine(allowedRoot, false, null, null); // read-only MVP
+        private volatile BgFsRouter _bgRouter; // null = background mode off; roots are added one by one by the user
+        private ListBox _lstBgRoots;
+        private ComboBox _cmbBgMode;
+        private Label _lblBgStatus;
         private bool _listening;
+        private volatile bool _wantListening;
+        private int _reconnecting;
+        private long _reconnectCount;
+        private long _rxDropped;
+        private long _skippedFrames;
+        private int _consecRxFail;
+        private SessionIo _io;
+        private Label _lblHealth;
+        private System.Threading.Timer _watchdog;
         private bool _forceNextKeyframe;
         private long _lastViewerActivityMs;
 
@@ -47,8 +65,9 @@ namespace AlKobri.Host
             _screenProvider = new ScreenTileProvider();
             _inputExecutor = new NativeInputExecutor(null, null, null);
 
-            Text = "الكوبري (Al-Kobri) — مضيف مشاركة الشاشة والتحكم بيدك";
-            Size = new Size(640, 596);
+            Text = "الكوبري (Al-Kobri) v" + Updater.Version + " — مضيف مشاركة الشاشة والتحكم بيدك";
+            if (Program.PostUpdateFile != null) { Shown += delegate { try { System.IO.File.WriteAllText(Program.PostUpdateFile, "ok"); } catch { } }; }
+            Size = new Size(640, 775);
             FormBorderStyle = FormBorderStyle.FixedSingle;
             MaximizeBox = false;
             StartPosition = FormStartPosition.CenterScreen;
@@ -139,6 +158,56 @@ namespace AlKobri.Host
             Button btnRevoke = MakeButton("إلغاء الاقتران", new Rectangle(20, 286, 115, 36), Color.FromArgb(185, 28, 28));
             btnRevoke.Click += delegate { RevokeSelectedPeer(); };
 
+            // Background file mode: explicit, folder-scoped, off by default. The user picks the allowed
+            // folder and a mode; the engine is only constructed on this explicit click and only answers
+            // frames inside an approved E2EE session. In-place edit stays gated off in the engine.
+            _lblBgStatus = new Label
+            {
+                Bounds = new Rectangle(20, 556, 585, 24),
+                BackColor = Color.FromArgb(30, 41, 59),
+                ForeColor = Color.FromArgb(148, 163, 184),
+                TextAlign = ContentAlignment.MiddleCenter,
+                Text = "وضع الملفات في الخلفية: متوقف"
+            };
+            Button btnBgPick = MakeButton("إضافة مجلد", new Rectangle(20, 584, 115, 29), Color.FromArgb(14, 165, 233));
+            btnBgPick.ForeColor = Color.Black;
+            btnBgPick.Click += delegate { AddBackgroundRoot(); };
+            _lstBgRoots = new ListBox
+            {
+                Bounds = new Rectangle(140, 584, 300, 64),
+                BackColor = Color.FromArgb(30, 41, 59),
+                ForeColor = Color.White,
+                BorderStyle = BorderStyle.FixedSingle,
+                RightToLeft = RightToLeft.No,
+                IntegralHeight = false
+            };
+            _cmbBgMode = new ComboBox
+            {
+                Bounds = new Rectangle(445, 584, 160, 28),
+                DropDownStyle = ComboBoxStyle.DropDownList,
+                BackColor = Color.FromArgb(30, 41, 59),
+                ForeColor = Color.White
+            };
+            _cmbBgMode.Items.Add("قراءة فقط");
+            _cmbBgMode.Items.Add("قراءة + كتابة");
+            _cmbBgMode.SelectedIndex = 0;
+            Button _btnBgRemove = MakeButton("إزالة المحدد", new Rectangle(20, 618, 115, 30), Color.FromArgb(51, 65, 85));
+            _btnBgRemove.Click += delegate { RemoveSelectedBackgroundRoot(); };
+            Button _btnBgAll = MakeButton("تفعيل كل الجهاز (كل الأقراص)", new Rectangle(320, 654, 285, 30), Color.FromArgb(180, 83, 9));
+            _btnBgAll.Click += delegate { EnableWholeDeviceMode(); };
+            Button _btnBgStop = MakeButton("إيقاف وضع الملفات", new Rectangle(20, 654, 290, 30), Color.FromArgb(185, 28, 28));
+            _btnBgStop.Click += delegate { DisableBackgroundMode(); };
+
+            _lblHealth = new Label
+            {
+                Bounds = new Rectangle(20, 692, 585, 40),
+                BackColor = Color.FromArgb(30, 41, 59),
+                ForeColor = Color.FromArgb(148, 163, 184),
+                TextAlign = ContentAlignment.MiddleCenter,
+                Font = new Font("Segoe UI", 9f, FontStyle.Regular),
+                Text = "صحة الاتصال: —"
+            };
+
             _txtLog = new TextBox
             {
                 Bounds = new Rectangle(20, 406, 585, 135),
@@ -154,7 +223,8 @@ namespace AlKobri.Host
             {
                 _lblSessionBanner, lblRelay, _txtRelayUrl, lblToken, _txtRelayToken, lblRoom, _txtRoomId, btnCopyRoom,
                 _btnToggleListen, _btnStopSession, lblPair, _txtPairCode, btnGenPair, btnCopyPair,
-                lblPairedList, _lstPaired, btnRevoke, _txtLog
+                lblPairedList, _lstPaired, btnRevoke, _txtLog,
+                _lblHealth, _lblBgStatus, btnBgPick, _lstBgRoots, _cmbBgMode, _btnBgRemove, _btnBgAll, _btnBgStop
             });
 
             _frameTimer = new System.Windows.Forms.Timer { Interval = 85 };
@@ -162,6 +232,7 @@ namespace AlKobri.Host
 
             WireEvents();
             RefreshPairedList();
+            _watchdog = new System.Threading.Timer(OnWatchdog, null, 3000, 3000);
         }
 
         private void WireEvents()
@@ -194,18 +265,21 @@ namespace AlKobri.Host
             {
                 BeginInvoke((MethodInvoker)delegate
                 {
-                    if (_listening)
+                    if (_listening || _wantListening)
                     {
                         StopActiveSession("NETWORK_LOST");
                         _listening = false;
                         UpdateStatusBanner();
                         AppendLog("انقطع الاتصال بالوسيط؛ تم إيقاف التحكم وتحرير أي مفاتيح معلقة.");
+                        if (_wantListening) StartReconnectLoop();
                     }
                 });
             };
 
             FormClosing += delegate
             {
+                _wantListening = false;
+                try { if (_watchdog != null) _watchdog.Dispose(); } catch { }
                 _frameTimer.Stop();
                 StopActiveSession("E_HOST_STOPPED");
                 _transport.Dispose();
@@ -216,8 +290,9 @@ namespace AlKobri.Host
 
         private async void ToggleListeningAsync()
         {
-            if (_listening)
+            if (_listening || _wantListening)
             {
+                _wantListening = false;
                 StopActiveSession("E_HOST_STOPPED");
                 _listening = false;
                 await _transport.CloseCleanAsync();
@@ -226,8 +301,27 @@ namespace AlKobri.Host
                 return;
             }
 
+            _wantListening = true;
+            if (Interlocked.Exchange(ref _reconnecting, 1) == 1) return;
+            bool ok = false;
+            try
+            {
+                _btnToggleListen.Enabled = false;
+                ok = await TryConnectOnceAsync();
+            }
+            finally
+            {
+                _btnToggleListen.Enabled = true;
+                Interlocked.Exchange(ref _reconnecting, 0);
+            }
+            if (!ok && _wantListening) StartReconnectLoop();
+        }
+
+        // One connect attempt: open the relay socket and register as host. Returns false on any failure.
+        private async Task<bool> TryConnectOnceAsync()
+        {
             string baseUrl = _txtRelayUrl.Text.Trim().TrimEnd('/');
-            if (string.IsNullOrEmpty(baseUrl)) return;
+            if (string.IsNullOrEmpty(baseUrl)) return false;
             _state.RelayBaseUrl = baseUrl;
             string relayToken = _txtRelayToken.Text.Trim();
             _state.RelayToken = relayToken;
@@ -240,7 +334,6 @@ namespace AlKobri.Host
 
             try
             {
-                _btnToggleListen.Enabled = false;
                 using (CancellationTokenSource cts = new CancellationTokenSource(TimeSpan.FromSeconds(10)))
                 {
                     await _transport.ConnectAsync(new Uri(fullUrl), cts.Token);
@@ -249,17 +342,120 @@ namespace AlKobri.Host
                 await _transport.SendJsonAsync(_handshake.BuildHostRegisterJson());
                 UpdateStatusBanner();
                 AppendLog("تم الاتصال بالوسيط في وضع انتظار الطلبات الموقّعة.");
+                return true;
             }
             catch (Exception ex)
             {
                 string safeMsg = ex.Message ?? string.Empty;
                 if (!string.IsNullOrEmpty(relayToken)) safeMsg = safeMsg.Replace(relayToken, "[REDACTED]");
                 AppendLog("فشل الاتصال بالوسيط: " + safeMsg);
+                return false;
+            }
+        }
+
+        // Automatic reconnect with backoff (1s, 2s, 4s ... 30s) while the user wants the host listening.
+        private async void StartReconnectLoop()
+        {
+            if (Interlocked.Exchange(ref _reconnecting, 1) == 1) return;
+            try
+            {
+                int delayMs = 1000;
+                while (_wantListening && !IsDisposed)
+                {
+                    await Task.Delay(delayMs);
+                    if (!_wantListening || IsDisposed) break;
+                    if (_listening && _transport.IsOpen) break;
+                    bool ok = await TryConnectOnceAsync();
+                    if (ok)
+                    {
+                        Interlocked.Increment(ref _reconnectCount);
+                        AppendLog("تمت إعادة الاتصال بالوسيط تلقائيًا.");
+                        break;
+                    }
+                    delayMs = Math.Min(delayMs * 2, 30000);
+                }
+            }
+            catch (Exception ex)
+            {
+                AppendLog("خطأ إعادة الاتصال: " + ex.Message);
             }
             finally
             {
-                _btnToggleListen.Enabled = true;
+                Interlocked.Exchange(ref _reconnecting, 0);
             }
+        }
+
+        // Runs on its own thread, independent of the UI thread: stalled session, stalled send, dead socket, health line.
+        private void OnWatchdog(object state)
+        {
+            try
+            {
+                if (IsDisposed) return;
+                long now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+                ActiveSessionContext sess = _activeSession;
+                SessionIo io = _io;
+                if (sess != null)
+                {
+                    if (now - _lastViewerActivityMs > 15000L)
+                    {
+                        AppendLogThreadSafe("المراقب: لا نبضات من المساعد؛ إنهاء الجلسة.");
+                        BeginInvoke((MethodInvoker)delegate { StopActiveSession("HEARTBEAT_TIMEOUT"); });
+                    }
+                    else if (io != null && io.SendStalledMs > 12000L)
+                    {
+                        AppendLogThreadSafe("المراقب: الإرسال متوقف أكثر من 12 ثانية؛ إعادة بناء الاتصال.");
+                        _transport.Abort();
+                    }
+                }
+                else if (_wantListening && _listening && !_transport.IsOpen)
+                {
+                    AppendLogThreadSafe("المراقب: الاتصال بالوسيط مفقود؛ إعادة الاتصال.");
+                    BeginInvoke((MethodInvoker)delegate
+                    {
+                        _listening = false;
+                        UpdateStatusBanner();
+                        StartReconnectLoop();
+                    });
+                }
+                else if (_wantListening && !_listening && Interlocked.CompareExchange(ref _reconnecting, 0, 0) == 0)
+                {
+                    BeginInvoke((MethodInvoker)delegate { StartReconnectLoop(); });
+                }
+                UpdateHealthLabel(now, sess, io);
+            }
+            catch { }
+        }
+
+        private void UpdateHealthLabel(long now, ActiveSessionContext sess, SessionIo io)
+        {
+            string state;
+            if (sess != null) state = "جلسة نشطة";
+            else if (_listening && _transport.IsOpen) state = "في الانتظار (متصل)";
+            else if (_wantListening) state = "جاري إعادة الاتصال";
+            else state = "متوقف";
+            long kb = io != null ? io.BulkBytes / 1024L : 0L;
+            long lateOk = 0;
+            long idleSec = sess != null ? Math.Max(0L, (now - _lastViewerActivityMs) / 1000L) : 0L;
+            long skipped = Interlocked.Read(ref _skippedFrames) + (io != null ? io.DroppedBulk : 0L);
+            string text = "صحة الاتصال: " + state
+                + "  |  طابور الإرسال: " + kb + " ك.ب"
+                + "  |  لقطات متخطاة: " + skipped
+                + "  |  حزم مرفوضة: " + Interlocked.Read(ref _rxDropped)
+                + "  |  إعادة اتصال: " + Interlocked.Read(ref _reconnectCount)
+                + "  |  آخر نبضة: " + idleSec + " ث" + (lateOk > 0 ? "" : "");
+            Color col = Color.FromArgb(148, 163, 184);
+            if (sess != null && idleSec > 5) col = Color.FromArgb(250, 204, 21);
+            else if (sess != null) col = Color.FromArgb(134, 239, 172);
+            else if (_wantListening && !_listening) col = Color.FromArgb(251, 146, 60);
+            try
+            {
+                BeginInvoke((MethodInvoker)delegate
+                {
+                    _lblHealth.Text = text;
+                    _lblHealth.ForeColor = col;
+                });
+            }
+            catch { }
         }
 
         private void GeneratePairingCode()
@@ -316,6 +512,10 @@ namespace AlKobri.Host
             {
                 StopActiveSession("SUPERSEDED");
                 _activeSession = ctx;
+                _consecRxFail = 0;
+                SessionIo oldIo = _io;
+                _io = new SessionIo(_transport, ctx.Cipher, ProcessSessionCommand);
+                if (oldIo != null) oldIo.Dispose();
                 _inputExecutor.ResumeInput();
                 _forceNextKeyframe = true;
                 _lastViewerActivityMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
@@ -335,7 +535,8 @@ namespace AlKobri.Host
         private void OnFrameTick()
         {
             ActiveSessionContext sess = _activeSession;
-            if (sess == null) return;
+            SessionIo io = _io;
+            if (sess == null || io == null) return;
 
             long now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
             if (now - _lastViewerActivityMs > 15000L)
@@ -347,6 +548,14 @@ namespace AlKobri.Host
 
             _inputExecutor.SweepExpiredLeases();
 
+            // Backpressure: while the uplink is backed up, do not capture or queue more screen data.
+            // Changed tiles keep accumulating in the capture state and go out once the backlog drains.
+            if (io.Congested)
+            {
+                Interlocked.Increment(ref _skippedFrames);
+                return;
+            }
+
             try
             {
                 ScreenFrameCaptureResult cap = _screenProvider.CaptureNext(_forceNextKeyframe);
@@ -357,20 +566,25 @@ namespace AlKobri.Host
                 {
                     byte[] meta = WireFrameCodec.EncodeScreenMeta(
                         cap.FrameId, cap.OriginX, cap.OriginY, cap.Width, cap.Height, cap.DpiPercent, 0, 1);
-                    _transport.SendBinaryAsync(sess.Cipher.Seal(meta));
+                    io.EnqueueControl(meta);
                 }
 
                 if (cap.ChangedTiles.Count > 0)
                 {
-                    List<byte[]> chunks = WireFrameCodec.EncodeTileChunks(cap.FrameId, wasKey, cap.ChangedTiles, 450000);
+                    List<byte[]> chunks = WireFrameCodec.EncodeTileChunks(cap.FrameId, wasKey, cap.ChangedTiles, 60000);
                     for (int i = 0; i < chunks.Count; i++)
                     {
-                        _transport.SendBinaryAsync(sess.Cipher.Seal(chunks[i]));
+                        if (!io.EnqueueBulk(chunks[i], false))
+                        {
+                            // A dropped chunk leaves the viewer picture stale: resend a full keyframe once it drains.
+                            _forceNextKeyframe = true;
+                            break;
+                        }
                     }
                 }
 
                 byte[] curBytes = WireFrameCodec.EncodeCursorPos(cap.CursorX, cap.CursorY, true);
-                _transport.SendBinaryAsync(sess.Cipher.Seal(curBytes));
+                io.EnqueueCursor(curBytes);
             }
             catch (Exception ex)
             {
@@ -386,48 +600,101 @@ namespace AlKobri.Host
         private void OnEncryptedBinaryReceived(byte[] wireBytes)
         {
             ActiveSessionContext sess = _activeSession;
-            if (sess == null) return;
+            SessionIo io = _io;
+            if (sess == null || io == null) return;
 
+            byte[] plain;
             try
             {
-                byte[] plain = sess.Cipher.Open(wireBytes);
-                if (plain.Length == 0) return;
-                _lastViewerActivityMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-
-                byte msgType = plain[0];
-                if (msgType == WireFrameCodec.MsgPing)
-                {
-                    ulong ts = WireFrameCodec.DecodePing(plain);
-                    byte[] pong = WireFrameCodec.EncodePong(ts, 0);
-                    _transport.SendBinaryAsync(sess.Cipher.Seal(pong));
-                }
-                else if (msgType == WireFrameCodec.MsgInputCmd)
-                {
-                    string jsonText = Encoding.UTF8.GetString(plain, 1, plain.Length - 1);
-                    Dictionary<string, object> cmd = _json.Deserialize<Dictionary<string, object>>(jsonText);
-                    if (cmd == null) return;
-
-                    uint cmdId = Convert.ToUInt32(cmd["cmd_id"]);
-                    string op = Convert.ToString(cmd["op"]);
-                    if (op == "request_keyframe")
-                    {
-                        _forceNextKeyframe = true;
-                        byte[] ackKf = WireFrameCodec.EncodeInputAck(cmdId, NativeInputExecutor.AckOk, 0, 0);
-                        _transport.SendBinaryAsync(sess.Cipher.Seal(ackKf));
-                        return;
-                    }
-
-                    Rectangle primaryBounds = Screen.PrimaryScreen.Bounds;
-                    Rectangle virtualBounds = SystemInformation.VirtualScreen;
-                    InputExecutionResult res = _inputExecutor.ExecuteCommand(cmd, primaryBounds, virtualBounds);
-                    byte[] ack = WireFrameCodec.EncodeInputAck(cmdId, res.AckStatus, res.InsertedCount, res.ExpectedCount);
-                    _transport.SendBinaryAsync(sess.Cipher.Seal(ack));
-                }
+                plain = sess.Cipher.Open(wireBytes);
+                _consecRxFail = 0;
+            }
+            catch (ProtocolException pex)
+            {
+                // A late, duplicated or stale packet is dropped quietly: it must never end the session.
+                Interlocked.Increment(ref _rxDropped);
+                if (pex.Code == "E_REPLAY_DETECTED" || pex.Code == "E_STALE_EPOCH" || pex.Code == "E_HOST_STOPPED") return;
+                RegisterBadPacket(pex.Message);
+                return;
             }
             catch (Exception ex)
             {
-                AppendLogThreadSafe("تم رفض حزمة غير صالحة وإنهاء الجلسة: " + ex.Message);
+                Interlocked.Increment(ref _rxDropped);
+                RegisterBadPacket(ex.Message);
+                return;
+            }
+
+            if (plain.Length == 0) return;
+            _lastViewerActivityMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+
+            byte msgType = plain[0];
+            if (msgType == WireFrameCodec.MsgPing)
+            {
+                try
+                {
+                    ulong ts = WireFrameCodec.DecodePing(plain);
+                    io.EnqueueControl(WireFrameCodec.EncodePong(ts, 0));
+                }
+                catch (Exception) { Interlocked.Increment(ref _rxDropped); }
+            }
+            else if (msgType == BgFrames.MsgFsRequest || msgType == WireFrameCodec.MsgInputCmd)
+            {
+                io.EnqueueCommand(plain);
+            }
+        }
+
+        // Only a run of undecryptable packets (never a single one) ends the session.
+        private void RegisterBadPacket(string detail)
+        {
+            int n = Interlocked.Increment(ref _consecRxFail);
+            if (n >= 5)
+            {
+                AppendLogThreadSafe("تم رفض عدة حزم غير صالحة متتالية وإنهاء الجلسة: " + detail);
                 BeginInvoke((MethodInvoker)delegate { StopActiveSession("E_SIG_INVALID"); });
+            }
+        }
+
+        // Runs on the session command worker thread (never the receive loop), one command at a time, in order.
+        private void ProcessSessionCommand(byte[] plain)
+        {
+            SessionIo io = _io;
+            if (io == null || plain == null || plain.Length == 0) return;
+            byte msgType = plain[0];
+
+            if (msgType == BgFrames.MsgFsRequest)
+            {
+                // The whole plaintext is one inner FS frame (0x20 ...). The engine never throws and
+                // always answers with a 0x21 result frame. A null engine means the mode is off, so the
+                // request is refused with DISABLED instead of touching the disk.
+                byte[] fsResult;
+                BgFsRouter eng = _bgRouter;
+                if (eng == null)
+                    fsResult = BgFrames.EncodeResult(0, BgStatus.Disabled, new BgObject().Set("error", "background file mode is not enabled"), null);
+                else
+                    fsResult = eng.HandleFrame(plain);
+                io.EnqueueBulk(fsResult, true);
+                return;
+            }
+
+            if (msgType == WireFrameCodec.MsgInputCmd)
+            {
+                string jsonText = Encoding.UTF8.GetString(plain, 1, plain.Length - 1);
+                Dictionary<string, object> cmd = _json.Deserialize<Dictionary<string, object>>(jsonText);
+                if (cmd == null) return;
+
+                uint cmdId = Convert.ToUInt32(cmd["cmd_id"]);
+                string op = Convert.ToString(cmd["op"]);
+                if (op == "request_keyframe")
+                {
+                    _forceNextKeyframe = true;
+                    io.EnqueueControl(WireFrameCodec.EncodeInputAck(cmdId, NativeInputExecutor.AckOk, 0, 0));
+                    return;
+                }
+
+                Rectangle primaryBounds = Screen.PrimaryScreen.Bounds;
+                Rectangle virtualBounds = SystemInformation.VirtualScreen;
+                InputExecutionResult res = _inputExecutor.ExecuteCommand(cmd, primaryBounds, virtualBounds);
+                io.EnqueueControl(WireFrameCodec.EncodeInputAck(cmdId, res.AckStatus, res.InsertedCount, res.ExpectedCount));
             }
         }
 
@@ -445,6 +712,9 @@ namespace AlKobri.Host
 
             ActiveSessionContext prev = _activeSession;
             _activeSession = null;
+            SessionIo prevIo = _io;
+            _io = null;
+            if (prevIo != null) prevIo.Dispose();
             if (prev != null)
             {
                 try
@@ -522,6 +792,107 @@ namespace AlKobri.Host
             _txtLog.AppendText(stamped);
         }
 
+        // Each folder is its own explicit approval: pick it, confirm it, and it gets its own jailed engine
+        // (own reparse/escape checks, fixed-NTFS rule, same-folder backups). Whole drives and overlapping
+        // folders are refused. The mode chosen in the combo box applies to the folder being added.
+        private void AddBackgroundRoot()
+        {
+            string folder = null;
+            using (FolderBrowserDialog dlg = new FolderBrowserDialog())
+            {
+                dlg.Description = "اختر مجلد مشروع واحد تسمح به لوضع الملفات في الخلفية";
+                dlg.ShowNewFolderButton = false;
+                if (dlg.ShowDialog(this) != DialogResult.OK) return;
+                folder = dlg.SelectedPath;
+            }
+            if (string.IsNullOrEmpty(folder) || !System.IO.Directory.Exists(folder))
+            {
+                AppendLog("وضع الملفات: اختر مجلدًا موجودًا.");
+                return;
+            }
+            bool writes = _cmbBgMode.SelectedIndex == 1;
+            string modeText = writes ? "قراءة + كتابة" : "قراءة فقط";
+            DialogResult confirm = MessageBox.Show(this,
+                "إضافة هذا المجلد لوضع الملفات في الخلفية؟\n\nالمجلد: " + folder + "\nالوضع: " + modeText +
+                "\n\nملفات هذا المجلد فقط وما تحته، بدون تشغيل برامج. أي مجلد آخر مرتبط بالمشروع لازم تضيفه بنفسك بشكل منفصل. قبل أي تعديل بتتحفظ نسخة احتياطية في نفس المجلد.",
+                "تأكيد إضافة مجلد", MessageBoxButtons.YesNo, MessageBoxIcon.Warning);
+            if (confirm != DialogResult.Yes) return;
+            try
+            {
+                BgFsRouter router = _bgRouter;
+                if (router == null) router = new BgFsRouter();
+                // In-place edit stays enabled (Windows boundary suite passed on CI run 46544896951), only for
+                // roots the user adds here; each edit still makes a same-folder backup first.
+                string label = router.AddRoot(folder, writes, true);
+                _bgRouter = router;
+                RefreshBackgroundRootsUi();
+                AppendLog("تمت إضافة المجلد (" + modeText + "): " + folder + " باسم: " + label);
+            }
+            catch (Exception ex)
+            {
+                AppendLog("رفض إضافة المجلد: " + ex.Message);
+            }
+        }
+
+        // Whole-device mode, chosen by the user: every local fixed drive becomes reachable, each through its own
+        // jailed engine. Visible state, explicit confirmation each time it is turned on, off by default and after
+        // restart, no elevation: Windows permissions still apply. Edits still make a same-folder backup first.
+        private void EnableWholeDeviceMode()
+        {
+            bool writes = _cmbBgMode.SelectedIndex == 1;
+            string modeText = writes ? "قراءة + كتابة" : "قراءة فقط";
+            DialogResult confirm = MessageBox.Show(this,
+                "تفعيل وضع الملفات في الخلفية على كل الجهاز؟\n\nالوضع: " + modeText +
+                "\n\nالمساعد يقدر يوصل لأي ملف في الأقراص الثابتة اللي حسابك ويندوز يسمحله بيها، من غير ما تختار مجلد. بدون تشغيل برامج. قبل أي تعديل بتتحفظ نسخة احتياطية في نفس المجلد، ولا بيتمسح أي ملف تلقائيًا. بيفضل شغال لحد ما تضغط إيقاف أو تقفل البرنامج.",
+                "تأكيد وضع كل الجهاز", MessageBoxButtons.YesNo, MessageBoxIcon.Warning);
+            if (confirm != DialogResult.Yes) return;
+            try
+            {
+                BgFsRouter router = new BgFsRouter();
+                string[] notes;
+                string[] drives = router.AddAllFixedDrives(writes, true, out notes);
+                if (drives.Length == 0) { AppendLog("وضع كل الجهاز: مفيش أقراص ثابتة جاهزة."); return; }
+                _bgRouter = router;
+                RefreshBackgroundRootsUi();
+                _lblBgStatus.Text = "وضع الملفات في الخلفية: كل الجهاز (" + modeText + ") — الأقراص: " + string.Join(" ", drives);
+                AppendLog("تم تفعيل وضع كل الجهاز (" + modeText + "): " + string.Join(", ", drives));
+                foreach (string n in notes) AppendLog("وضع كل الجهاز: " + n);
+            }
+            catch (Exception ex)
+            {
+                AppendLog("رفض وضع كل الجهاز: " + ex.Message);
+            }
+        }
+
+        private void RemoveSelectedBackgroundRoot()
+        {
+            BgFsRouter router = _bgRouter;
+            if (router == null || _lstBgRoots.SelectedItem == null) return;
+            string item = _lstBgRoots.SelectedItem.ToString();
+            int i = item.IndexOf(" = ");
+            string label = i > 0 ? item.Substring(0, i) : item;
+            router.RemoveRoot(label);
+            if (router.Count == 0) _bgRouter = null;
+            RefreshBackgroundRootsUi();
+            AppendLog("تمت إزالة المجلد: " + label);
+        }
+
+        private void RefreshBackgroundRootsUi()
+        {
+            _lstBgRoots.Items.Clear();
+            BgFsRouter router = _bgRouter;
+            if (router == null) { _lblBgStatus.Text = "وضع الملفات في الخلفية: متوقف"; return; }
+            foreach (string d in router.Describe()) _lstBgRoots.Items.Add(d);
+            _lblBgStatus.Text = "وضع الملفات في الخلفية: شغّال على " + router.Count + " مجلد";
+        }
+
+        private void DisableBackgroundMode()
+        {
+            _bgRouter = null; // any in-flight upload is abandoned; staging is cleaned on next add
+            RefreshBackgroundRootsUi();
+            AppendLog("تم إيقاف وضع الملفات في الخلفية لكل المجلدات.");
+        }
+
         private static Button MakeButton(string text, Rectangle bounds, Color back)
         {
             Button b = new Button
@@ -540,6 +911,8 @@ namespace AlKobri.Host
 
     public static class Program
     {
+        public static string PostUpdateFile;
+
         [STAThread]
         public static int Main(string[] args)
         {
@@ -548,6 +921,24 @@ namespace AlKobri.Host
             if (args != null && args.Length > 0 && args[0] == "--self-test")
             {
                 return RunOfflineSelfTest();
+            }
+            if (args != null && args.Length > 3 && args[0] == "--updater-selftest")
+            {
+                return Updater.SelfTest(args[1], args[2], args[3]);
+            }
+            if (args != null && args.Length > 1 && args[0] == "--updater-hold")
+            {
+                System.Threading.Thread.Sleep(int.Parse(args[1]) * 1000);
+                return 0;
+            }
+            if (args != null && args.Length > 1 && args[0] == "--post-update")
+            {
+                PostUpdateFile = args[1];
+            }
+            else
+            {
+                Updater.CleanupOldBestEffort();
+                if (Updater.TryUpdateAtStartup()) { return 0; }
             }
 
             Application.EnableVisualStyles();

@@ -267,6 +267,37 @@ describe("2. E2EE Key Schedule, Nonce Continuity & Path-Switch Epoch Fencing", (
     };
   }
 
+  it("sliding replay window accepts a late packet once, rejects duplicates and very old packets", async () => {
+    const { hostCipher, viewerCipher } = await createLinkedCiphers();
+    const pkts = [];
+    for (let i = 0; i < 80; i += 1) pkts.push(await hostCipher.seal(utf8Bytes("p" + i)));
+    // 0 then 2 then 1 (late): all accepted once
+    await viewerCipher.open(pkts[0]);
+    await viewerCipher.open(pkts[2]);
+    const late = await viewerCipher.open(pkts[1]);
+    assert.equal(late.seq, 1n);
+    // duplicate of the late one and of the max are replays
+    for (const dup of [pkts[1], pkts[2], pkts[0]]) {
+      await assert.rejects(
+        () => viewerCipher.open(dup),
+        (err) => err instanceof ProtocolError && err.code === "E_REPLAY_DETECTED"
+      );
+    }
+    // jump far ahead: packets 64+ behind are too old
+    await viewerCipher.open(pkts[79]);
+    await assert.rejects(
+      () => viewerCipher.open(pkts[3]),
+      (err) => err instanceof ProtocolError && err.code === "E_REPLAY_DETECTED"
+    );
+    // 20 is within the 64 window behind 79 and was never seen: accepted
+    const ok = await viewerCipher.open(pkts[20]);
+    assert.equal(ok.seq, 20n);
+    await assert.rejects(
+      () => viewerCipher.open(pkts[20]),
+      (err) => err instanceof ProtocolError && err.code === "E_REPLAY_DETECTED"
+    );
+  });
+
   it("never resets txSeq across WSS -> WebRTC -> WSS switches and fences retired epochs", async () => {
     const { hostCipher, viewerCipher } = await createLinkedCiphers();
 

@@ -12,6 +12,7 @@ namespace AlKobri.Host
     public static class BgPathJail
     {
         public const string CtrlDir = ".alkobri";
+        public const string TempPrefix = ".alkobri-";   // per-folder in-flight upload temp files (whole-device mode)
         public const int MaxPathChars = 240;
         static readonly string[] Reserved = new string[] { "CON", "PRN", "AUX", "NUL", "CLOCK$",
             "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
@@ -50,6 +51,7 @@ namespace AlKobri.Host
                 baseName = baseName.ToUpperInvariant();
                 for (int r = 0; r < Reserved.Length; r++) if (Reserved[r] == baseName) throw new BgJailException("reserved device name");
                 if (string.Equals(s, CtrlDir, StringComparison.OrdinalIgnoreCase)) throw new BgJailException("control folder is not addressable");
+                if (s.StartsWith(TempPrefix, StringComparison.OrdinalIgnoreCase)) throw new BgJailException("control file is not addressable");
                 int tilde = s.IndexOf('~');
                 if (tilde >= 0 && tilde + 1 < s.Length && s[tilde + 1] >= '0' && s[tilde + 1] <= '9') throw new BgJailException("8.3 short name pattern");
             }
@@ -60,6 +62,8 @@ namespace AlKobri.Host
         {
             string full = Path.GetFullPath(rootDir).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
             if (full.Length == 0) full = Path.DirectorySeparatorChar.ToString();
+            // "C:" alone means "current dir on C:"; a drive root must keep its trailing separator.
+            if (full.Length == 2 && full[1] == ':') full = full + Path.DirectorySeparatorChar;
             DirectoryInfo di = new DirectoryInfo(full);
             if (!di.Exists) throw new BgJailException("root is not a directory");
             if ((di.Attributes & FileAttributes.ReparsePoint) != 0) throw new BgJailException("root is a link");
@@ -97,7 +101,8 @@ namespace AlKobri.Host
         public static bool Inside(string root, string p)
         {
             if (string.Equals(p, root, PathCmp)) return true;
-            return p.StartsWith(root + Path.DirectorySeparatorChar, PathCmp);
+            string pre = root.Length > 0 && root[root.Length - 1] == Path.DirectorySeparatorChar ? root : root + Path.DirectorySeparatorChar;
+            return p.StartsWith(pre, PathCmp);
         }
 
         public static string ResolveInRoot(string rootFull, string rel)

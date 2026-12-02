@@ -235,6 +235,9 @@ export class SessionCipherEndpoint {
     this.txSeq = 0n;
     this.rxCurrentEpoch = 1;
     this.rxMaxSeq = -1n;
+    this.rxWindow = 0n; // bit i set => packet (rxMaxSeq - i) already accepted (sliding 64-packet window)
+    this.lateAccepted = 0;
+    this.replaysDropped = 0;
     this.destroyed = false;
   }
 
@@ -309,11 +312,16 @@ export class SessionCipherEndpoint {
         `Packet from retired transport epoch ${pktEpoch} < ${this.rxCurrentEpoch}`
       );
     }
-    if (pktSeq <= this.rxMaxSeq) {
-      throw new ProtocolError(
-        "E_REPLAY_DETECTED",
-        `Replay or out-of-order packet seq ${pktSeq} <= ${this.rxMaxSeq}`
-      );
+    if (this.rxMaxSeq >= 0n && pktSeq <= this.rxMaxSeq) {
+      // Sliding replay window: a packet that arrives late is accepted once; duplicates and very old ones are dropped.
+      const behind = this.rxMaxSeq - pktSeq;
+      if (behind >= 64n || ((this.rxWindow >> behind) & 1n) === 1n) {
+        this.replaysDropped += 1;
+        throw new ProtocolError(
+          "E_REPLAY_DETECTED",
+          `Replay or too-old packet seq ${pktSeq} <= ${this.rxMaxSeq}`
+        );
+      }
     }
 
     const iv = buildGcmIv(this.rxMat.ivPrefix, pktSeq);
@@ -333,7 +341,17 @@ export class SessionCipherEndpoint {
     const epochAdvanced = pktEpoch > this.rxCurrentEpoch;
     const seqGap = this.rxMaxSeq >= 0n && pktSeq > this.rxMaxSeq + 1n;
     this.rxCurrentEpoch = pktEpoch;
-    this.rxMaxSeq = pktSeq;
+    if (this.rxMaxSeq < 0n) {
+      this.rxMaxSeq = pktSeq;
+      this.rxWindow = 1n;
+    } else if (pktSeq > this.rxMaxSeq) {
+      const shift = pktSeq - this.rxMaxSeq;
+      this.rxWindow = shift >= 64n ? 1n : ((this.rxWindow << shift) | 1n) & 0xffffffffffffffffn;
+      this.rxMaxSeq = pktSeq;
+    } else {
+      this.rxWindow |= 1n << (this.rxMaxSeq - pktSeq);
+      this.lateAccepted += 1;
+    }
 
     return {
       plaintext: new Uint8Array(decryptedBuf),

@@ -314,6 +314,9 @@ namespace AlKobri.Host
         private uint _rxCurrentEpoch = 1;
         private bool _hasRxSeq = false;
         private ulong _rxMaxSeq = 0;
+        private ulong _rxWindow = 0; // bit i set => packet (max - i) already accepted
+        public long LatePacketsAccepted;
+        public long ReplaysDropped;
         private bool _disposed = false;
 
         public HostSessionCipher(byte[] sharedSecretZ, byte[] nonceH, byte[] nonceV, string sessionId)
@@ -392,7 +395,20 @@ namespace AlKobri.Host
                 if (pktEpoch < _rxCurrentEpoch)
                     throw new ProtocolException("E_STALE_EPOCH", "Packet from retired epoch");
                 if (_hasRxSeq && pktSeq <= _rxMaxSeq)
-                    throw new ProtocolException("E_REPLAY_DETECTED", "Replayed or non-monotonic packet seq");
+                {
+                    // Sliding 64-packet window: a late packet is fine once; a duplicate or very old one is dropped.
+                    ulong behind = _rxMaxSeq - pktSeq;
+                    if (behind >= 64UL)
+                    {
+                        ReplaysDropped++;
+                        throw new ProtocolException("E_REPLAY_DETECTED", "Packet too old for replay window");
+                    }
+                    if ((_rxWindow & (1UL << (int)behind)) != 0UL)
+                    {
+                        ReplaysDropped++;
+                        throw new ProtocolException("E_REPLAY_DETECTED", "Duplicate packet seq");
+                    }
+                }
 
                 byte[] aad = new byte[14];
                 Buffer.BlockCopy(wire, 0, aad, 0, 14);
@@ -402,8 +418,23 @@ namespace AlKobri.Host
 
                 byte[] plain = _rxGcm.DecryptAndVerify(iv, aad, wire, 14, wire.Length - 14);
                 _rxCurrentEpoch = pktEpoch;
-                _rxMaxSeq = pktSeq;
-                _hasRxSeq = true;
+                if (!_hasRxSeq)
+                {
+                    _rxMaxSeq = pktSeq;
+                    _rxWindow = 1UL;
+                    _hasRxSeq = true;
+                }
+                else if (pktSeq > _rxMaxSeq)
+                {
+                    ulong shift = pktSeq - _rxMaxSeq;
+                    _rxWindow = shift >= 64UL ? 1UL : ((_rxWindow << (int)shift) | 1UL);
+                    _rxMaxSeq = pktSeq;
+                }
+                else
+                {
+                    _rxWindow |= 1UL << (int)(_rxMaxSeq - pktSeq);
+                    LatePacketsAccepted++;
+                }
                 return plain;
             }
         }

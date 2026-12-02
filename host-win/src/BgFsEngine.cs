@@ -34,6 +34,11 @@ namespace AlKobri.Host
         // The engine never overwrites and never deletes backups.
         readonly string _root;
         readonly string _ctrl;
+        // Per-folder staging (whole-device mode): the upload temp file lives in the TARGET's own folder, so it is always
+        // on the same volume (atomic Replace/Move), needs no write access beyond what the edit itself needs, and never
+        // needs a control folder at a drive root. The log goes to a per-user folder. Normal folder roots keep the
+        // original root-level control folder.
+        readonly bool _perFolderStaging;
         readonly BgFsHooks _hooks;
         readonly Func<DateTime> _now;
         Upload _upload;
@@ -47,9 +52,14 @@ namespace AlKobri.Host
         }
 
         public BgFsEngine(string rootDir, bool writesEnabled, BgFsHooks hooks, Func<DateTime> now)
+            : this(rootDir, writesEnabled, hooks, now, null) { }
+
+        // perUserCtrlDir != null selects per-folder staging; the log goes to that per-user directory.
+        public BgFsEngine(string rootDir, bool writesEnabled, BgFsHooks hooks, Func<DateTime> now, string perUserCtrlDir)
         {
             _root = BgPathJail.FullRoot(rootDir);
-            _ctrl = Path.Combine(_root, BgPathJail.CtrlDir);
+            _perFolderStaging = perUserCtrlDir != null;
+            _ctrl = _perFolderStaging ? perUserCtrlDir : Path.Combine(_root, BgPathJail.CtrlDir);
             _hooks = hooks == null ? new BgFsHooks() : hooks;
             _now = now == null ? (Func<DateTime>)delegate { return DateTime.UtcNow; } : now;
             WritesEnabled = writesEnabled;
@@ -67,8 +77,15 @@ namespace AlKobri.Host
                     if (!string.Equals(fmt, "NTFS", StringComparison.OrdinalIgnoreCase))
                         throw new BgJailException("root must be on NTFS for safe replace semantics");
                 }
-                Directory.CreateDirectory(Path.Combine(_ctrl, "staging"));
-                CleanStaging();
+                if (_perFolderStaging)
+                {
+                    try { Directory.CreateDirectory(_ctrl); } catch (Exception) { } // log only; failure never blocks edits
+                }
+                else
+                {
+                    Directory.CreateDirectory(Path.Combine(_ctrl, "staging"));
+                    CleanStaging();
+                }
             }
         }
 
@@ -179,6 +196,7 @@ namespace AlKobri.Host
             {
                 string n = Path.GetFileName(p);
                 if (abs == _root && string.Equals(n, BgPathJail.CtrlDir, BgPathJail.PathCmp)) continue;
+                if (n.StartsWith(BgPathJail.TempPrefix, BgPathJail.PathCmp)) continue; // in-flight upload temp files are never listed
                 names.Add(n);
             }
             names.Sort(StringComparer.Ordinal);
@@ -300,8 +318,17 @@ namespace AlKobri.Host
                 try { if (Sha256Hex(ReadAllShared(cur)) != baseHash) throw new BgOpException(BgStatus.Conflict, "file changed since it was read"); }
                 catch (IOException) { throw new BgOpException(BgStatus.Conflict, "file is locked by another program, nothing written"); }
             }
-            string part = Path.Combine(Path.Combine(_ctrl, "staging"), uploadId + ".part");
+            string part;
+            if (_perFolderStaging)
+            {
+                string dir = Path.GetDirectoryName(abs);
+                Directory.CreateDirectory(dir);
+                Target(rel); // re-verify containment after creating directories
+                part = Path.Combine(dir, BgPathJail.TempPrefix + uploadId + ".part");
+            }
+            else part = Path.Combine(Path.Combine(_ctrl, "staging"), uploadId + ".part");
             using (FileStream fs = new FileStream(part, FileMode.CreateNew, FileAccess.Write, FileShare.None)) { }
+            if (_perFolderStaging) { try { File.SetAttributes(part, FileAttributes.Hidden); } catch (Exception) { } }
             Upload u = new Upload();
             u.Id = uploadId; u.Rel = rel; u.Abs = abs; u.Mode = mode; u.Total = (int)total; u.Size = size; u.FinalHash = finalHash; u.BaseHash = baseHash; u.Part = part;
             u.BaseChanged = baseChanged;
@@ -327,6 +354,7 @@ namespace AlKobri.Host
 
         BgObject Commit(Upload u)
         {
+            if (_perFolderStaging) { try { File.SetAttributes(u.Part, FileAttributes.Normal); } catch (Exception) { } } // the final file must not be hidden
             if (u.Mode == "output")
             {
                 // Copy-on-write: pick the first free derived sibling name, create-never-overwrite each attempt.

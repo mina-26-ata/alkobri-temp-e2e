@@ -1,0 +1,53 @@
+name: host-v4
+on:
+  workflow_dispatch:
+
+jobs:
+  build-host:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build host and fake test exes with in-box csc
+        shell: pwsh
+        run: |
+          $csc = "C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
+          $src = Get-ChildItem -Path "host-win/src" -Filter "*.cs" | Sort-Object Name | Select-Object -ExpandProperty FullName
+          New-Item -ItemType Directory -Force -Path "dist" | Out-Null
+          & $csc /nologo /target:winexe /platform:x64 /optimize+ /out:dist/alkobri.exe /r:System.dll /r:System.Core.dll /r:System.Numerics.dll /r:System.Security.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll /r:System.Web.Extensions.dll $src
+          if ($LASTEXITCODE -ne 0) { throw "csc failed $LASTEXITCODE" }
+          & $csc /nologo /target:exe /out:dist/good.exe ci/fake/Good.cs
+          if ($LASTEXITCODE -ne 0) { throw "csc good failed" }
+          & $csc /nologo /target:exe /out:dist/bad.exe ci/fake/Bad.cs
+          if ($LASTEXITCODE -ne 0) { throw "csc bad failed" }
+
+      - name: Host crypto self-test (non-fatal)
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          $p = Start-Process -FilePath .\dist\alkobri.exe -ArgumentList "--self-test" -Wait -PassThru
+          Write-Host "self-test exit: $($p.ExitCode)"
+
+      - name: Updater E2E (update, rollback, live-session refusal, bad signature)
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path "work" | Out-Null
+          $w = (Resolve-Path work).Path
+          $g = (Resolve-Path dist/good.exe).Path
+          $b = (Resolve-Path dist/bad.exe).Path
+          $p = Start-Process -FilePath .\dist\alkobri.exe -ArgumentList "--updater-selftest","`"$w`"","`"$g`"","`"$b`"" -Wait -PassThru
+          Write-Host "updater selftest exit: $($p.ExitCode)"
+          if ($p.ExitCode -ne 0) { throw "updater selftest failed: $($p.ExitCode)" }
+
+      - name: Hash
+        shell: bash
+        run: sha256sum dist/alkobri.exe | tee artifact-sha.txt
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: alkobri-host-v4
+          path: |
+            dist/alkobri.exe
+            artifact-sha.txt

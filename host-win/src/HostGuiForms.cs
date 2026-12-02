@@ -24,28 +24,35 @@ namespace AlKobri.Host
             RightToLeftLayout = true;
             BackColor = Color.FromArgb(127, 29, 29);
             ForeColor = Color.White;
-            Size = new Size(520, 42);
+            // Small and translucent, parked at the bottom-right of the working area so it never covers
+            // browser tabs or title bars. Still always on top, red, and always shows the Stop button;
+            // it turns fully opaque while the mouse is over it.
+            // Windows enforces a ~39px minimum window height, so the window is 39px tall and a Region keeps only the
+            // bottom 26px visible and clickable (the top 13px are not part of the window).
+            Size = new Size(250, 39);
+            Region = new Region(new Rectangle(0, 13, 250, 26));
+            Opacity = 0.6;
 
             Rectangle workArea = Screen.PrimaryScreen.WorkingArea;
-            Location = new Point(workArea.Left + (workArea.Width - Width) / 2, workArea.Top + 4);
+            Location = new Point(workArea.Right - Width - 8, workArea.Bottom - Height - 8);
 
             _lblStatus = new Label
             {
                 AutoSize = false,
                 TextAlign = ContentAlignment.MiddleRight,
-                Font = new Font("Segoe UI", 9.5f, FontStyle.Bold),
-                Bounds = new Rectangle(145, 5, 360, 32),
+                Font = new Font("Segoe UI", 8f, FontStyle.Bold),
+                Bounds = new Rectangle(70, 15, 175, 22),
                 Text = "جلسة تحكم نشطة"
             };
 
             _btnStop = new Button
             {
-                Text = "إيقاف فوري (قطع التحكم)",
+                Text = "إيقاف",
                 BackColor = Color.FromArgb(239, 68, 68),
                 ForeColor = Color.White,
                 FlatStyle = FlatStyle.Flat,
-                Font = new Font("Segoe UI", 9f, FontStyle.Bold),
-                Bounds = new Rectangle(10, 6, 130, 30)
+                Font = new Font("Segoe UI", 8f, FontStyle.Bold),
+                Bounds = new Rectangle(4, 15, 62, 22)
             };
             _btnStop.FlatAppearance.BorderSize = 0;
             _btnStop.Click += delegate
@@ -53,6 +60,10 @@ namespace AlKobri.Host
                 EventHandler h = StopClicked;
                 if (h != null) h(this, EventArgs.Empty);
             };
+            MouseEnter += delegate { Opacity = 1.0; };
+            MouseLeave += delegate { if (!ClientRectangle.Contains(PointToClient(Cursor.Position))) Opacity = 0.6; };
+            _lblStatus.MouseEnter += delegate { Opacity = 1.0; };
+            _btnStop.MouseEnter += delegate { Opacity = 1.0; };
 
             Controls.Add(_lblStatus);
             Controls.Add(_btnStop);
@@ -60,7 +71,7 @@ namespace AlKobri.Host
 
         public void SetAssistantLabel(string assistantLabel)
         {
-            _lblStatus.Text = string.Format("متصل الآن: {0} — تحكم نشط", assistantLabel);
+            _lblStatus.Text = string.Format("متصل: {0}", assistantLabel);
         }
     }
 
