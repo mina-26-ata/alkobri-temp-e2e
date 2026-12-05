@@ -139,6 +139,92 @@ namespace AlKobri.Host
         [DllImport("user32.dll")]
         private static extern bool SetProcessDPIAware();
 
+        [DllImport("user32.dll")]
+        private static extern IntPtr GetForegroundWindow();
+
+        [DllImport("user32.dll")]
+        private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern IntPtr OpenProcess(uint dwDesiredAccess, bool bInheritHandle, uint dwProcessId);
+
+        [DllImport("kernel32.dll")]
+        private static extern IntPtr GetCurrentProcess();
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool CloseHandle(IntPtr hObject);
+
+        [DllImport("advapi32.dll", SetLastError = true)]
+        private static extern bool OpenProcessToken(IntPtr ProcessHandle, uint DesiredAccess, out IntPtr TokenHandle);
+
+        [DllImport("advapi32.dll", SetLastError = true)]
+        private static extern bool GetTokenInformation(IntPtr TokenHandle, int TokenInformationClass, IntPtr TokenInformation, uint TokenInformationLength, out uint ReturnLength);
+
+        [DllImport("advapi32.dll")]
+        private static extern IntPtr GetSidSubAuthorityCount(IntPtr pSid);
+
+        [DllImport("advapi32.dll")]
+        private static extern IntPtr GetSidSubAuthority(IntPtr pSid, int nSubAuthority);
+
+        private const uint ProcessQueryLimitedInformation = 0x1000;
+        private const uint TokenQueryAccess = 0x0008;
+        private const int TokenIntegrityLevelInfo = 25;
+
+        // Integrity level of a process token (0x2000 medium, 0x3000 high, 0x4000 system), or -1 when unknown.
+        // Another process whose token we cannot open from our own level is treated as elevated above us:
+        // that is exactly the UIPI case this check exists to catch.
+        private static int QueryProcessIntegrityLevel(IntPtr hProcess, bool own)
+        {
+            IntPtr token = IntPtr.Zero;
+            try
+            {
+                if (!OpenProcessToken(hProcess, TokenQueryAccess, out token))
+                    return own ? -1 : 0x3000;
+                uint needed = 0;
+                GetTokenInformation(token, TokenIntegrityLevelInfo, IntPtr.Zero, 0, out needed);
+                if (needed < 8 || needed > 1024) return -1;
+                IntPtr buf = System.Runtime.InteropServices.Marshal.AllocHGlobal((int)needed);
+                try
+                {
+                    uint outLen;
+                    if (!GetTokenInformation(token, TokenIntegrityLevelInfo, buf, needed, out outLen)) return -1;
+                    IntPtr sid = System.Runtime.InteropServices.Marshal.ReadIntPtr(buf); // TOKEN_MANDATORY_LABEL.Label
+                    if (sid == IntPtr.Zero) return -1;
+                    int count = System.Runtime.InteropServices.Marshal.ReadByte(GetSidSubAuthorityCount(sid));
+                    if (count < 1) return -1;
+                    return System.Runtime.InteropServices.Marshal.ReadInt32(GetSidSubAuthority(sid, count - 1));
+                }
+                finally { System.Runtime.InteropServices.Marshal.FreeHGlobal(buf); }
+            }
+            catch { return -1; }
+            finally { if (token != IntPtr.Zero) CloseHandle(token); }
+        }
+
+        // True when the foreground window belongs to a process above our integrity level. UIPI silently
+        // drops SendInput from a lower-integrity process then, so we must report the block instead of
+        // acking a successful insert. When we cannot tell, we proceed: wrongly blocking all input is worse.
+        private static bool ForegroundOutranksUs()
+        {
+            IntPtr hProc = IntPtr.Zero;
+            try
+            {
+                IntPtr hwnd = GetForegroundWindow();
+                if (hwnd == IntPtr.Zero) return false;
+                uint pid;
+                GetWindowThreadProcessId(hwnd, out pid);
+                if (pid == 0) return false;
+                hProc = OpenProcess(ProcessQueryLimitedInformation, false, pid);
+                if (hProc == IntPtr.Zero) return false;
+                int own = QueryProcessIntegrityLevel(GetCurrentProcess(), true);
+                if (own < 0) return false;
+                int fg = QueryProcessIntegrityLevel(hProc, false);
+                if (fg < 0) return false;
+                return fg > own;
+            }
+            catch { return false; }
+            finally { if (hProc != IntPtr.Zero) CloseHandle(hProc); }
+        }
+
         private readonly Func<WinInputStruct[], uint> _sendFn;
         private readonly Func<bool> _desktopCheckFn;
         private MemoryMappedFile _mmf;
@@ -236,6 +322,8 @@ namespace AlKobri.Host
             {
                 if (_inputStopped)
                     return new InputExecutionResult { AckStatus = AckDesktopUnavailable, InsertedCount = 0, ExpectedCount = 0, GeneratedBatch = new WinInputStruct[0] };
+                if (ForegroundOutranksUs())
+                    return new InputExecutionResult { AckStatus = AckBlockedByUipi, InsertedCount = 0, ExpectedCount = 0, GeneratedBatch = new WinInputStruct[0] };
                 return ExecuteCommandCore(cmd, captureBounds, virtualBounds);
             }
         }
