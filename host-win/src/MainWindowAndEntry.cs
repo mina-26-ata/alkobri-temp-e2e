@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Drawing;
 using System.Text;
@@ -232,6 +232,7 @@ namespace AlKobri.Host
 
             WireEvents();
             RefreshPairedList();
+            if (Program.AutoListen) { Shown += delegate { ToggleListeningAsync(); }; }
             _watchdog = new System.Threading.Timer(OnWatchdog, null, 3000, 3000);
         }
 
@@ -957,6 +958,7 @@ namespace AlKobri.Host
             if (args != null && args.Length > 1 && args[0] == "--post-update")
             {
                 PostUpdateFile = args[1];
+                try { System.IO.File.WriteAllText(PostUpdateFile, "ok"); } catch { }
             }
             else
             {
@@ -964,10 +966,81 @@ namespace AlKobri.Host
                 if (Updater.TryUpdateAtStartup()) { return 0; }
             }
 
+            // v4.0.4: a non-elevated host cannot send input to administrator windows (UIPI silently drops it).
+            // When started by hand without elevation, hand over to the "ElKobri" scheduled task, which starts
+            // this same exe elevated; the elevated instance then opens listening on its own.
+            if (!IsElevatedProcess() && ScheduledTaskExists("ElKobri") && !HandoffThrottled())
+            {
+                MarkHandoff();
+                StartScheduledTask("ElKobri");
+                return 0;
+            }
+            AutoListen = IsElevatedProcess();
+
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
             Application.Run(new MainWindowForm());
             return 0;
+        }
+
+        public static bool AutoListen;
+
+        private static bool IsElevatedProcess()
+        {
+            try
+            {
+                using (System.Security.Principal.WindowsIdentity id = System.Security.Principal.WindowsIdentity.GetCurrent())
+                {
+                    return new System.Security.Principal.WindowsPrincipal(id).IsInRole(System.Security.Principal.WindowsBuiltInRole.Administrator);
+                }
+            }
+            catch { return true; }
+        }
+
+        private static string HandoffFlagPath() { return System.IO.Path.Combine(System.IO.Path.GetTempPath(), "alkobri-elev-handoff.flag"); }
+
+        private static bool HandoffThrottled()
+        {
+            try
+            {
+                return System.IO.File.Exists(HandoffFlagPath())
+                    && (System.DateTime.UtcNow - System.IO.File.GetLastWriteTimeUtc(HandoffFlagPath())) < System.TimeSpan.FromMinutes(2);
+            }
+            catch { return false; }
+        }
+
+        private static void MarkHandoff()
+        {
+            try { System.IO.File.WriteAllText(HandoffFlagPath(), "x"); } catch { }
+        }
+
+        private static bool ScheduledTaskExists(string name)
+        {
+            try
+            {
+                System.Diagnostics.Process p = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("schtasks.exe", "/query /tn \"" + name + "\"")
+                {
+                    CreateNoWindow = true, UseShellExecute = false,
+                    RedirectStandardOutput = true, RedirectStandardError = true,
+                    WindowStyle = System.Diagnostics.ProcessWindowStyle.Hidden
+                });
+                if (!p.WaitForExit(15000)) { try { p.Kill(); } catch { } return false; }
+                return p.ExitCode == 0;
+            }
+            catch { return false; }
+        }
+
+        private static void StartScheduledTask(string name)
+        {
+            try
+            {
+                System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("schtasks.exe", "/run /tn \"" + name + "\"")
+                {
+                    CreateNoWindow = true, UseShellExecute = false,
+                    WindowStyle = System.Diagnostics.ProcessWindowStyle.Hidden
+                });
+            }
+            catch { }
         }
 
         private static int RunOfflineSelfTest()
