@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
@@ -33,9 +33,9 @@ namespace AlKobri.Host
 
     public static class Updater
     {
-        public const string Version = "4.0.2";
-        public const string DefaultManifestUrl = "https://github.com/mina-26-ata/alkobri-temp-e2e/releases/latest/download/manifest.json";
-        public const string DefaultSignatureUrl = "https://github.com/mina-26-ata/alkobri-temp-e2e/releases/latest/download/manifest.sig";
+        public const string Version = "4.0.3";
+        public const string DefaultManifestUrl = "https://github.com/mina-26-ata/alkobri-temp-e2e/releases/download/public/manifest.json";
+        public const string DefaultSignatureUrl = "https://github.com/mina-26-ata/alkobri-temp-e2e/releases/download/public/manifest.sig";
         // Replaced by CI before build (see MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEhMmzk94wwOtEccmucoGlXCUQbIv8+Wzs98DNRg3FF2s2QPn6JR1gF6RNqsF+VMfws8C/ONMaHXgTJlxQoDo+Pw== handling in the workflow).
         public const string PublicKeySpkiBase64 = "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEhMmzk94wwOtEccmucoGlXCUQbIv8+Wzs98DNRg3FF2s2QPn6JR1gF6RNqsF+VMfws8C/ONMaHXgTJlxQoDo+Pw==";
 

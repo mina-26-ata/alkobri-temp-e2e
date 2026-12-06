@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Drawing;
 using System.Text;
@@ -65,9 +65,9 @@ namespace AlKobri.Host
             _screenProvider = new ScreenTileProvider();
             _inputExecutor = new NativeInputExecutor(null, null, null);
 
-            Text = "الكوبري (Al-Kobri) v" + Updater.Version + " — مضيف مشاركة الشاشة والتحكم بيدك";
+            Text = "الكوبري بواسطة مينا عطا — v" + Updater.Version + " — مضيف مشاركة الشاشة والتحكم بيدك";
             if (Program.PostUpdateFile != null) { Shown += delegate { try { System.IO.File.WriteAllText(Program.PostUpdateFile, "ok"); } catch { } }; }
-            Size = new Size(640, 775);
+            Size = new Size(640, 812);
             FormBorderStyle = FormBorderStyle.FixedSingle;
             MaximizeBox = false;
             StartPosition = FormStartPosition.CenterScreen;
@@ -208,6 +208,16 @@ namespace AlKobri.Host
                 Text = "صحة الاتصال: —"
             };
 
+            Label _lblCredit = new Label
+            {
+                Bounds = new Rectangle(20, 740, 585, 30),
+                BackColor = Color.FromArgb(30, 41, 59),
+                ForeColor = Color.FromArgb(250, 204, 21),
+                TextAlign = ContentAlignment.MiddleCenter,
+                Font = new Font("Segoe UI", 9.5f, FontStyle.Bold),
+                Text = "صمم هذا البرنامج (الكوبري) بواسطة مينا عطا — 00201221737865"
+            };
+
             _txtLog = new TextBox
             {
                 Bounds = new Rectangle(20, 406, 585, 135),
@@ -224,7 +234,7 @@ namespace AlKobri.Host
                 _lblSessionBanner, lblRelay, _txtRelayUrl, lblToken, _txtRelayToken, lblRoom, _txtRoomId, btnCopyRoom,
                 _btnToggleListen, _btnStopSession, lblPair, _txtPairCode, btnGenPair, btnCopyPair,
                 lblPairedList, _lstPaired, btnRevoke, _txtLog,
-                _lblHealth, _lblBgStatus, btnBgPick, _lstBgRoots, _cmbBgMode, _btnBgRemove, _btnBgAll, _btnBgStop
+                _lblHealth, _lblCredit, _lblBgStatus, btnBgPick, _lstBgRoots, _cmbBgMode, _btnBgRemove, _btnBgAll, _btnBgStop
             });
 
             _frameTimer = new System.Windows.Forms.Timer { Interval = 85 };
