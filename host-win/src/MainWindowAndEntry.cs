@@ -959,6 +959,7 @@ namespace AlKobri.Host
             {
                 PostUpdateFile = args[1];
                 try { System.IO.File.WriteAllText(PostUpdateFile, "ok"); } catch { }
+                Updater.CleanupOldBestEffort();
             }
             else
             {
@@ -975,7 +976,8 @@ namespace AlKobri.Host
                 StartScheduledTask("ElKobri");
                 return 0;
             }
-            AutoListen = IsElevatedProcess();
+            // v4.0.5 (Mina, Dec 7): always open listening on launch, no button press.
+            AutoListen = true;
 
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
