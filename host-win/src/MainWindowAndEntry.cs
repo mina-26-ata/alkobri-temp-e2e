@@ -66,7 +66,10 @@ namespace AlKobri.Host
             _inputExecutor = new NativeInputExecutor(null, null, null);
 
             Text = "الكوبري بواسطة مينا عطا — v" + Updater.Version + " — مضيف مشاركة الشاشة والتحكم بيدك";
+            try { Icon = System.Drawing.Icon.ExtractAssociatedIcon(System.Windows.Forms.Application.ExecutablePath); } catch { }
+
             if (Program.PostUpdateFile != null) { Shown += delegate { try { System.IO.File.WriteAllText(Program.PostUpdateFile, "ok"); } catch { } }; }
+            if (Program.AutoListen) { Shown += delegate { ToggleListeningAsync(); }; }
             Size = new Size(640, 812);
             FormBorderStyle = FormBorderStyle.FixedSingle;
             MaximizeBox = false;
@@ -210,12 +213,28 @@ namespace AlKobri.Host
 
             Label _lblCredit = new Label
             {
-                Bounds = new Rectangle(20, 740, 585, 30),
+                Bounds = new Rectangle(14, 740, 610, 30),
                 BackColor = Color.FromArgb(30, 41, 59),
                 ForeColor = Color.FromArgb(250, 204, 21),
                 TextAlign = ContentAlignment.MiddleCenter,
-                Font = new Font("Segoe UI", 9.5f, FontStyle.Bold),
-                Text = "صمم هذا البرنامج (الكوبري) بواسطة مينا عطا — 00201221737865"
+                Font = new Font("Segoe UI", 8.5f, FontStyle.Bold),
+                Text = ""
+            };
+            // v4.0.5: the phone number must stay in Western digits even on Arabic-locale Windows
+            // (GDI digit substitution would turn it into Arabic-Indic). Draw the credit line
+            // ourselves with StringDigitSubstitute.None.
+            string creditText = "صمم هذا البرنامج (الكوبري) بواسطة مينا عطا — لدعمي عبر انستا باي: 00201221737865";
+            _lblCredit.Paint += delegate(object creditSender, PaintEventArgs creditArgs)
+            {
+                StringFormat creditFmt = new StringFormat();
+                creditFmt.Alignment = StringAlignment.Center;
+                creditFmt.LineAlignment = StringAlignment.Center;
+                creditFmt.FormatFlags = StringFormatFlags.DirectionRightToLeft;
+                creditFmt.SetDigitSubstitution(0, StringDigitSubstitute.None);
+                using (SolidBrush creditBrush = new SolidBrush(_lblCredit.ForeColor))
+                {
+                    creditArgs.Graphics.DrawString(creditText, _lblCredit.Font, creditBrush, _lblCredit.ClientRectangle, creditFmt);
+                }
             };
 
             _txtLog = new TextBox
@@ -234,8 +253,64 @@ namespace AlKobri.Host
                 _lblSessionBanner, lblRelay, _txtRelayUrl, lblToken, _txtRelayToken, lblRoom, _txtRoomId, btnCopyRoom,
                 _btnToggleListen, _btnStopSession, lblPair, _txtPairCode, btnGenPair, btnCopyPair,
                 lblPairedList, _lstPaired, btnRevoke, _txtLog,
-                _lblHealth, _lblCredit, _lblBgStatus, btnBgPick, _lstBgRoots, _cmbBgMode, _btnBgRemove, _btnBgAll, _btnBgStop
+                _lblHealth, _lblBgStatus, btnBgPick, _lstBgRoots, _cmbBgMode, _btnBgRemove, _btnBgAll, _btnBgStop
             });
+
+            // v4.0.5 (Mina, Dec 7): top header block - logo + title + credit + instaPay
+            foreach (Control existingCtl in Controls)
+            {
+                int oldTop = existingCtl.Top;
+                existingCtl.Top = oldTop + 96 - (oldTop >= 541 ? 60 : 0);
+            }
+            _txtLog.Height = 75;
+            Size = new Size(640, 811);
+
+            Panel headerPanel = new Panel { Bounds = new Rectangle(0, 0, 640, 96), BackColor = Color.FromArgb(30, 41, 59) };
+            PictureBox logoBox = new PictureBox { Bounds = new Rectangle(12, 8, 80, 80), SizeMode = PictureBoxSizeMode.Zoom, BackColor = Color.Transparent };
+            try
+            {
+                System.Reflection.Assembly headerAsm = System.Reflection.Assembly.GetExecutingAssembly();
+                using (System.IO.Stream logoStream = headerAsm.GetManifestResourceStream("logo-tight.png"))
+                {
+                    if (logoStream != null) { using (Image tmpLogo = Image.FromStream(logoStream)) { logoBox.Image = new Bitmap(tmpLogo); } }
+                }
+            }
+            catch { }
+            Label lblHeadTitle = new Label
+            {
+                Bounds = new Rectangle(100, 6, 528, 42),
+                BackColor = Color.Transparent,
+                ForeColor = Color.White,
+                TextAlign = ContentAlignment.MiddleCenter,
+                Font = new Font("Segoe UI", 20f, FontStyle.Bold),
+                Text = "الكوبري"
+            };
+            Label lblHeadCredit = new Label
+            {
+                Bounds = new Rectangle(100, 50, 528, 26),
+                BackColor = Color.Transparent,
+                ForeColor = Color.FromArgb(250, 204, 21),
+                TextAlign = ContentAlignment.MiddleCenter,
+                Font = new Font("Segoe UI", 9f, FontStyle.Bold),
+                Text = ""
+            };
+            string headCreditText = "صمم هذا البرنامج (الكوبري) بواسطة مينا عطا — لدعمي عبر انستا باي: 00201221737865";
+            lblHeadCredit.Paint += delegate(object headSender, PaintEventArgs headArgs)
+            {
+                StringFormat headFmt = new StringFormat();
+                headFmt.Alignment = StringAlignment.Center;
+                headFmt.LineAlignment = StringAlignment.Center;
+                headFmt.FormatFlags = StringFormatFlags.DirectionRightToLeft;
+                headFmt.SetDigitSubstitution(0, StringDigitSubstitute.None);
+                using (SolidBrush headBrush = new SolidBrush(lblHeadCredit.ForeColor))
+                {
+                    headArgs.Graphics.DrawString(headCreditText, lblHeadCredit.Font, headBrush, lblHeadCredit.ClientRectangle, headFmt);
+                }
+            };
+            headerPanel.Controls.Add(logoBox);
+            headerPanel.Controls.Add(lblHeadTitle);
+            headerPanel.Controls.Add(lblHeadCredit);
+            Controls.Add(headerPanel);
 
             _frameTimer = new System.Windows.Forms.Timer { Interval = 85 };
             _frameTimer.Tick += delegate { OnFrameTick(); };
@@ -945,6 +1020,19 @@ namespace AlKobri.Host
     public static class Program
     {
         public static string PostUpdateFile;
+        public static bool AutoListen;
+
+        private static bool IsElevatedProcess()
+        {
+            try
+            {
+                using (System.Security.Principal.WindowsIdentity id = System.Security.Principal.WindowsIdentity.GetCurrent())
+                {
+                    return new System.Security.Principal.WindowsPrincipal(id).IsInRole(System.Security.Principal.WindowsBuiltInRole.Administrator);
+                }
+            }
+            catch { return true; }
+        }
 
         [STAThread]
         public static int Main(string[] args)
@@ -967,12 +1055,34 @@ namespace AlKobri.Host
             if (args != null && args.Length > 1 && args[0] == "--post-update")
             {
                 PostUpdateFile = args[1];
+                Updater.CleanupOldBestEffort();
             }
             else
             {
                 Updater.CleanupOldBestEffort();
                 if (Updater.TryUpdateAtStartup()) { return 0; }
             }
+
+            // v4.0.5 (public): a non-elevated host cannot send input to administrator windows (UIPI silently
+            // drops it). Public users have no scheduled task, so elevation uses the standard Windows consent:
+            // relaunch this same exe once with the UAC prompt (Verb "runas"), which names the exe honestly.
+            // If the user declines, the app still runs and listens; it just cannot control admin windows.
+            // No persistence, no auto-start, nothing hidden.
+            bool elevatedRetry = args != null && args.Length > 0 && args[0] == "--elevated";
+            if (!elevatedRetry && !IsElevatedProcess())
+            {
+                try
+                {
+                    System.Diagnostics.ProcessStartInfo el = new System.Diagnostics.ProcessStartInfo(Updater.SelfPath(), "--elevated");
+                    el.Verb = "runas";
+                    el.UseShellExecute = true;
+                    System.Diagnostics.Process.Start(el);
+                    return 0;
+                }
+                catch (System.ComponentModel.Win32Exception) { /* UAC declined: continue without elevation */ }
+                catch { }
+            }
+            AutoListen = true;
 
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
