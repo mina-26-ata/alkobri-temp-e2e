@@ -65,7 +65,9 @@ namespace AlKobri.Host
             _screenProvider = new ScreenTileProvider();
             _inputExecutor = new NativeInputExecutor(null, null, null);
 
-            Text = "الكوبري (Al-Kobri) v" + Updater.Version + " — مضيف مشاركة الشاشة والتحكم بيدك";
+            Text = "الكوبري بواسطة مينا عطا — v" + Updater.Version + " — مضيف مشاركة الشاشة والتحكم بيدك";
+            try { Icon = System.Drawing.Icon.ExtractAssociatedIcon(System.Windows.Forms.Application.ExecutablePath); } catch { }
+
             if (Program.PostUpdateFile != null) { Shown += delegate { try { System.IO.File.WriteAllText(Program.PostUpdateFile, "ok"); } catch { } }; }
             Size = new Size(640, 775);
             FormBorderStyle = FormBorderStyle.FixedSingle;
@@ -226,6 +228,62 @@ namespace AlKobri.Host
                 lblPairedList, _lstPaired, btnRevoke, _txtLog,
                 _lblHealth, _lblBgStatus, btnBgPick, _lstBgRoots, _cmbBgMode, _btnBgRemove, _btnBgAll, _btnBgStop
             });
+
+            // v4.0.5 (Mina, Dec 7): top header block - logo + title + credit
+            foreach (Control existingCtl in Controls)
+            {
+                int oldTop = existingCtl.Top;
+                existingCtl.Top = oldTop + 96 - (oldTop >= 541 ? 60 : 0);
+            }
+            _txtLog.Height = 75;
+            Size = new Size(640, 811);
+
+            Panel headerPanel = new Panel { Bounds = new Rectangle(0, 0, 640, 96), BackColor = Color.FromArgb(30, 41, 59) };
+            PictureBox logoBox = new PictureBox { Bounds = new Rectangle(12, 8, 80, 80), SizeMode = PictureBoxSizeMode.Zoom, BackColor = Color.Transparent };
+            try
+            {
+                System.Reflection.Assembly headerAsm = System.Reflection.Assembly.GetExecutingAssembly();
+                using (System.IO.Stream logoStream = headerAsm.GetManifestResourceStream("logo-tight.png"))
+                {
+                    if (logoStream != null) { using (Image tmpLogo = Image.FromStream(logoStream)) { logoBox.Image = new Bitmap(tmpLogo); } }
+                }
+            }
+            catch { }
+            Label lblHeadTitle = new Label
+            {
+                Bounds = new Rectangle(100, 6, 528, 42),
+                BackColor = Color.Transparent,
+                ForeColor = Color.White,
+                TextAlign = ContentAlignment.MiddleCenter,
+                Font = new Font("Segoe UI", 20f, FontStyle.Bold),
+                Text = "الكوبري"
+            };
+            Label lblHeadCredit = new Label
+            {
+                Bounds = new Rectangle(100, 50, 528, 26),
+                BackColor = Color.Transparent,
+                ForeColor = Color.FromArgb(250, 204, 21),
+                TextAlign = ContentAlignment.MiddleCenter,
+                Font = new Font("Segoe UI", 9f, FontStyle.Bold),
+                Text = ""
+            };
+            string headCreditText = "صمم هذا البرنامج (الكوبري) بواسطة مينا عطا";
+            lblHeadCredit.Paint += delegate(object headSender, PaintEventArgs headArgs)
+            {
+                StringFormat headFmt = new StringFormat();
+                headFmt.Alignment = StringAlignment.Center;
+                headFmt.LineAlignment = StringAlignment.Center;
+                headFmt.FormatFlags = StringFormatFlags.DirectionRightToLeft;
+                headFmt.SetDigitSubstitution(0, StringDigitSubstitute.None);
+                using (SolidBrush headBrush = new SolidBrush(lblHeadCredit.ForeColor))
+                {
+                    headArgs.Graphics.DrawString(headCreditText, lblHeadCredit.Font, headBrush, lblHeadCredit.ClientRectangle, headFmt);
+                }
+            };
+            headerPanel.Controls.Add(logoBox);
+            headerPanel.Controls.Add(lblHeadTitle);
+            headerPanel.Controls.Add(lblHeadCredit);
+            Controls.Add(headerPanel);
 
             _frameTimer = new System.Windows.Forms.Timer { Interval = 85 };
             _frameTimer.Tick += delegate { OnFrameTick(); };
