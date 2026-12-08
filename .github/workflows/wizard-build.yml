@@ -1,0 +1,62 @@
+name: wizard-build
+on:
+  workflow_dispatch:
+  push:
+    branches: [public-wizard]
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build host (in-box csc) with icon + logo resource
+        shell: pwsh
+        run: |
+          $csc = "C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
+          $src = Get-ChildItem -Path "host-win/src" -Filter "*.cs" | Sort-Object Name | Select-Object -ExpandProperty FullName
+          New-Item -ItemType Directory -Force -Path "dist" | Out-Null
+          & $csc /nologo /target:winexe /platform:x64 /optimize+ /out:dist/alkobri.exe /win32icon:assets/alkobri.ico "/resource:assets/logo-tight.png,logo-tight.png" /r:System.dll /r:System.Core.dll /r:System.Numerics.dll /r:System.Security.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll /r:System.Web.Extensions.dll $src
+          if ($LASTEXITCODE -ne 0) { throw "csc failed $LASTEXITCODE" }
+          & $csc /nologo /target:exe /out:dist/good.exe (Resolve-Path ci/fake/Good.cs).Path
+          & $csc /nologo /target:exe /out:dist/bad.exe (Resolve-Path ci/fake/Bad.cs).Path
+
+      - name: Host crypto self-test
+        shell: pwsh
+        run: |
+          $p = Start-Process -FilePath .\dist\alkobri.exe -ArgumentList "--self-test" -Wait -PassThru
+          Write-Host "self-test exit: $($p.ExitCode)"
+          if ($p.ExitCode -ne 0) { throw "self-test failed" }
+
+      - name: Updater E2E
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path "work" | Out-Null
+          $w = (Resolve-Path work).Path
+          $g = (Resolve-Path dist/good.exe).Path
+          $b = (Resolve-Path dist/bad.exe).Path
+          $p = Start-Process -FilePath .\dist\alkobri.exe -ArgumentList "--updater-selftest","`"$w`"","`"$g`"","`"$b`"" -Wait -PassThru
+          Write-Host "updater selftest exit: $($p.ExitCode)"
+          if ($p.ExitCode -ne 0) { throw "updater selftest failed: $($p.ExitCode)" }
+
+      - name: Render wizard screens
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path "shots" | Out-Null
+          $s = (Resolve-Path shots).Path
+          $p = Start-Process -FilePath .\dist\alkobri.exe -ArgumentList "--wizard-shots","`"$s`"" -Wait -PassThru
+          Write-Host "wizard-shots exit: $($p.ExitCode)"
+          Get-ChildItem shots | ForEach-Object { Write-Host $_.Name $_.Length }
+          if ($p.ExitCode -ne 0) { throw "wizard-shots failed" }
+
+      - name: Hash
+        shell: bash
+        run: sha256sum dist/alkobri.exe | tee artifact-sha.txt
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: alkobri-wizard
+          path: |
+            dist/alkobri.exe
+            artifact-sha.txt
+            shots/*

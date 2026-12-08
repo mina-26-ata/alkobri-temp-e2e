@@ -1047,6 +1047,12 @@ namespace AlKobri.Host
             {
                 return Updater.SelfTest(args[1], args[2], args[3]);
             }
+            if (args != null && args.Length > 1 && args[0] == "--wizard-shots")
+            {
+                Application.EnableVisualStyles();
+                Application.SetCompatibleTextRenderingDefault(false);
+                return WizardShots(args[1]);
+            }
             if (args != null && args.Length > 1 && args[0] == "--updater-hold")
             {
                 System.Threading.Thread.Sleep(int.Parse(args[1]) * 1000);
@@ -1086,7 +1092,53 @@ namespace AlKobri.Host
 
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
+            if (!SetupWizardInfo.IsDone()) { RunFirstRunWizard(); }
             Application.Run(new MainWindowForm());
+            return 0;
+        }
+
+        // v4.1.0 (public): guided first-run setup. Step 2 creates identity + room and pre-fills the relay address.
+        private static void RunFirstRunWizard()
+        {
+            try
+            {
+                DpapiHostStore store = new DpapiHostStore(null);
+                PersistedHostState st = store.LoadOrCreate(
+                    HostCryptoPrimitives.CreateNewEcdsaP256PrivateBlob,
+                    delegate { return Base64Url.Encode(HostCryptoPrimitives.RandomBytes(16)); });
+                if (string.IsNullOrEmpty(st.RelayBaseUrl) || st.RelayBaseUrl.StartsWith("ws://127.0.0.1"))
+                {
+                    st.RelayBaseUrl = SetupWizardInfo.RelayWssUrl(st.RoomId);
+                    store.Save(st);
+                }
+                SetupWizardForm w = new SetupWizardForm(st.RoomId, false);
+                Application.Run(w);
+                if (w.Completed) { SetupWizardInfo.MarkDone(null); }
+            }
+            catch { }
+        }
+
+        // CI helper: renders every wizard page to PNG with Form.DrawToBitmap, writes nothing else.
+        private static int WizardShots(string dir)
+        {
+            System.IO.Directory.CreateDirectory(dir);
+            SetupWizardForm f = new SetupWizardForm("AbCdEfGhIjKlMnOpQrStUw", true);
+            f.Show();
+            string[] emails = { null, null, "user@example.com", null };
+            for (int i = 0; i < 4; i++)
+            {
+                f.PreviewShowPage(i, emails[i]);
+                if (i == 3) f.PreviewClickCopy();
+                Application.DoEvents(); System.Threading.Thread.Sleep(300); Application.DoEvents();
+                using (Bitmap bmp = new Bitmap(f.Width, f.Height))
+                {
+                    f.DrawToBitmap(bmp, new Rectangle(0, 0, f.Width, f.Height));
+                    bmp.Save(System.IO.Path.Combine(dir, "wizard-" + (i + 1) + ".png"), System.Drawing.Imaging.ImageFormat.Png);
+                }
+            }
+            System.IO.File.WriteAllText(System.IO.Path.Combine(dir, "prompt.txt"), SetupWizardInfo.BuildPrompt("user@example.com", "AbCdEfGhIjKlMnOpQrStUw"), new UTF8Encoding(false));
+            System.IO.File.WriteAllText(System.IO.Path.Combine(dir, "relay.txt"), SetupWizardInfo.RelayWssUrl("AbCdEfGhIjKlMnOpQrStUw"));
+            f.Close();
             return 0;
         }
 

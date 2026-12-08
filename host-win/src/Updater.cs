@@ -33,11 +33,11 @@ namespace AlKobri.Host
 
     public static class Updater
     {
-        public const string Version = "4.0.5";
-        public const string DefaultManifestUrl = "https://github.com/mina-26-ata/alkobri-temp-e2e/releases/download/public/manifest.json";
-        public const string DefaultSignatureUrl = "https://github.com/mina-26-ata/alkobri-temp-e2e/releases/download/public/manifest.sig";
+        public const string Version = "4.1.0";
+        public const string DefaultManifestUrl = "https://github.com/mina-26-ata/alkobri-temp-e2e/releases/download/wizard/manifest.json";
+        public const string DefaultSignatureUrl = "https://github.com/mina-26-ata/alkobri-temp-e2e/releases/download/wizard/manifest.sig";
         // Replaced by CI before build (see MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEhMmzk94wwOtEccmucoGlXCUQbIv8+Wzs98DNRg3FF2s2QPn6JR1gF6RNqsF+VMfws8C/ONMaHXgTJlxQoDo+Pw== handling in the workflow).
-        public const string PublicKeySpkiBase64 = "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEhMmzk94wwOtEccmucoGlXCUQbIv8+Wzs98DNRg3FF2s2QPn6JR1gF6RNqsF+VMfws8C/ONMaHXgTJlxQoDo+Pw==";
+        public const string PublicKeySpkiBase64 = "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE8xq9qvHkOLfXQwaAJwn84zwlp7y+He1PCXr/TIq+b/Uezju6UalfPDHj2Li/fnw4PX6+eoMpB0u2QQqlayjhdQ==";
 
         public const int ResultUpdatedAndRelaunched = 0;
         public const int ResultRolledBack = 20;

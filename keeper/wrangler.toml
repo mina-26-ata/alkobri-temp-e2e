@@ -1,0 +1,24 @@
+name = "alkobri-keeper"
+main = "index.js"
+compatibility_date = "2025-10-01"
+
+# The keeper holds the assistant's side of the session on YOUR Cloudflare account, so the session
+# survives between requests. It reaches your relay (alkobri-relay, same account) through a service binding.
+# Deploy the relay FIRST (worker/), then this.
+[[services]]
+binding = "RELAY"
+service = "alkobri-relay"
+
+[durable_objects]
+bindings = [
+  { name = "KEEPER", class_name = "Keeper" }
+]
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["Keeper"]
+
+# Secrets (set with `wrangler secret put`, never in this file):
+#   KEEPER_IDENTITY_JWK   the assistant's P-256 private key (JWK JSON), from gen-secrets.mjs
+#   KEEPER_CMD_SECRET     shared secret that signs every command to the keeper, from gen-secrets.mjs
+#   RELAY_TOKEN           optional, only if you set a token on your relay
