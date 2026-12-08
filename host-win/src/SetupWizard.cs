@@ -15,7 +15,7 @@ namespace AlKobri.Host
     // Step 4 copies a ready prompt for the user's own assistant. No passwords or tokens are ever asked for or put in the prompt.
     public static class SetupWizardInfo
     {
-        public const string PackageUrl = "https://github.com/mina-26-ata/alkobri-temp-e2e/releases/tag/package";
+        public const string PackageUrl = "https://github.com/mina-26-ata/alkobri-temp-e2e/releases/tag/package-v4.1.0";
         public const string CloudflareSignUpUrl = "https://dash.cloudflare.com/sign-up";
         private static readonly Regex EmailRx = new Regex(@"^[^\s@]+@[^\s@]+\.[^\s@]{2,}$", RegexOptions.Compiled);
 
