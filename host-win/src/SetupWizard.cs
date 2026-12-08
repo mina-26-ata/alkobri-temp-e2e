@@ -223,9 +223,11 @@ namespace AlKobri.Host
                 catch { _lblCopied.Text = "ماقدرتش أنسخ. جرّب تاني."; }
             };
             p.Controls.Add(copy);
-            _lblCopied = new Label { Bounds = new Rectangle(0, 224, 585, 28), ForeColor = Color.FromArgb(134, 239, 172), Font = new Font("Segoe UI", 11f, FontStyle.Bold), Text = "" };
+            p.Controls.Add(new Label { Bounds = new Rectangle(0, 222, 585, 56), ForeColor = Color.FromArgb(203, 213, 225), Font = new Font("Segoe UI", 9.5f),
+                Text = "تقدر تلصق البرومت ده في أي مساعد ذكي بيقدر ينفذ أوامر وينشر على Cloudflare (زي Claude أو ChatGPT أو Antigravity وغيرهم). بس الأفضل تستخدم الإنستنكت، لأنه بيحفظ الأسرار في خزنته الآمنة وبيفضل يراقب الجهاز بعد كده." });
+            _lblCopied = new Label { Bounds = new Rectangle(0, 282, 585, 28), ForeColor = Color.FromArgb(134, 239, 172), Font = new Font("Segoe UI", 11f, FontStyle.Bold), Text = "" };
             p.Controls.Add(_lblCopied);
-            p.Controls.Add(new Label { Bounds = new Rectangle(0, 270, 585, 100), ForeColor = Color.FromArgb(148, 163, 184),
+            p.Controls.Add(new Label { Bounds = new Rectangle(0, 316, 585, 62), ForeColor = Color.FromArgb(148, 163, 184), Font = new Font("Segoe UI", 9f),
                 Text = "الرسالة مفيهاش أي باسورد أو مفتاح سري. بعد ما المساعد يخلص، هيطلب منك تدوس «توليد رمز» في البرنامج، ونافذة موافقة هتظهر على جهازك. دوس «إنهاء» دلوقتي عشان تفتح البرنامج." });
         }
 
