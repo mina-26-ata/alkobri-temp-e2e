@@ -63,8 +63,8 @@
 
 ## التحقق من الملفات (SHA256)
 
-- `alkobri-package-v4.1.0.zip` (نسخة البرنامج 4.1.1): `1c84ab712a540a4cc9186acd340be89a52f0b197d4d1bacf977f9a0f4979f496`
-- `host/alkobri.exe` (جوه الزيب): `1d12f2271d9113f19b6e4cce33f6139ca2b4bfa6b90385e62ffed150c5ae58ee`
+- `alkobri-package-v4.1.0.zip` (نسخة البرنامج 4.1.1): `fd5e6d58245bbe0e2e0a5ca23a01146e60619ccc10f9de8e080dd7d07ef40e6f`
+- `host/alkobri.exe` (جوه الزيب): `8f6ebf0548ae2e1660276dc3227d0f82ed63e0d736ac17cf849ff634c3cb894f`
 
 ## الإزالة الكاملة
 
