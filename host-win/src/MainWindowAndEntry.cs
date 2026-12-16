@@ -277,10 +277,11 @@ namespace AlKobri.Host
             foreach (Control existingCtl in Controls)
             {
                 int oldTop = existingCtl.Top;
-                existingCtl.Top = oldTop + 96 - (oldTop >= 541 ? 60 : 0);
+                existingCtl.Top = oldTop + 96 - (oldTop >= 541 ? 95 : 0);
             }
-            _txtLog.Height = 75;
-            Size = new Size(640, 811);
+            // v4.2.0: the window must fit a 768-tall screen without cutting the health line at the bottom.
+            _txtLog.Height = 45;
+            Size = new Size(640, 770);
 
             Panel headerPanel = new Panel { Bounds = new Rectangle(0, 0, 640, 96), BackColor = Color.FromArgb(30, 41, 59) };
             PictureBox logoBox = new PictureBox { Bounds = new Rectangle(12, 8, 80, 80), SizeMode = PictureBoxSizeMode.Zoom, BackColor = Color.Transparent };
