@@ -49,6 +49,15 @@ jobs:
           Get-ChildItem shots | ForEach-Object { Write-Host $_.Name $_.Length }
           if ($p.ExitCode -ne 0) { throw "wizard-shots failed" }
 
+      - name: Render main window and settings screens
+        shell: pwsh
+        run: |
+          $s = (Resolve-Path shots).Path
+          $p = Start-Process -FilePath .\dist\alkobri.exe -ArgumentList "--ui-shots","`"$s`"" -Wait -PassThru
+          Write-Host "ui-shots exit: $($p.ExitCode)"
+          Get-ChildItem shots | ForEach-Object { Write-Host $_.Name $_.Length }
+          if ($p.ExitCode -ne 0) { throw "ui-shots failed" }
+
       - name: Hash
         shell: bash
         run: sha256sum dist/alkobri.exe | tee artifact-sha.txt

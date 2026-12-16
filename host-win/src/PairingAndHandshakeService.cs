@@ -56,7 +56,17 @@ namespace AlKobri.Host
             _hostPubSpki = HostCryptoPrimitives.ExportPublicSpkiFromCngBlob(_hostPrivBlob);
         }
 
+        // v4.2.0: pairing does not need a one-time code. It is open whenever the user has receiving on, and the
+        // local approval window on the PC is still the gate for every new assistant. If the user does generate a
+        // code, it narrows pairing to whoever holds it for the next 5 minutes (optional extra confirmation).
+        public bool PairingOpen { get; set; }
+
         public bool IsPairingOpen
+        {
+            get { return PairingOpen || HasLivePairCode; }
+        }
+
+        private bool HasLivePairCode
         {
             get { return _activePairSecret != null && NowMs() <= _pairExpiresAtMs; }
         }
@@ -147,17 +157,13 @@ namespace AlKobri.Host
             }
             if (mode == "pair")
             {
-                if (_activePairSecret == null)
+                if (!IsPairingOpen)
                 {
                     SendError(viewerSockId, "E_PAIRING_CLOSED", "Pairing is closed");
                     return;
                 }
-                if (NowMs() > _pairExpiresAtMs)
-                {
-                    _activePairSecret = null;
-                    SendError(viewerSockId, "E_PAIR_EXPIRED", "Pairing token expired");
-                    return;
-                }
+                // An expired optional code simply stops being a requirement; it never blocks a fresh pairing.
+                if (_activePairSecret != null && NowMs() > _pairExpiresAtMs) _activePairSecret = null;
             }
 
             PruneExpiredChallenges();
@@ -198,12 +204,9 @@ namespace AlKobri.Host
             PendingChallengeInfo ch = ConsumeChallenge(GetStr(msg, "challenge_id"), "pair", viewerSockId);
             if (ch == null) return;
 
-            if (_activePairSecret == null || NowMs() > _pairExpiresAtMs)
-            {
-                _activePairSecret = null;
-                SendError(viewerSockId, "E_PAIR_EXPIRED", "Pairing expired");
-                return;
-            }
+            // v4.2.0: the one-time code is optional extra confirmation, never a requirement.
+            bool codeRequired = _activePairSecret != null && NowMs() <= _pairExpiresAtMs;
+            if (_activePairSecret != null && !codeRequired) _activePairSecret = null;
 
             byte[] nonceV = Base64Url.Decode(GetStr(msg, "nonce_v"));
             byte[] hmac = Base64Url.Decode(GetStr(msg, "pair_token_hmac"));
@@ -218,21 +221,28 @@ namespace AlKobri.Host
                 return;
             }
 
-            byte[] expectedHmac = HostCryptoPrimitives.ComputePairTokenHmac(_activePairSecret, ch.ChallengeId, _hostPubSpki, ch.ViewerSpki);
-            if (!HostCryptoPrimitives.FixedTimeEquals(hmac, expectedHmac))
+            if (codeRequired)
             {
-                _pairFailures++;
-                if (_pairFailures >= 3)
+                byte[] expectedHmac = HostCryptoPrimitives.ComputePairTokenHmac(_activePairSecret, ch.ChallengeId, _hostPubSpki, ch.ViewerSpki);
+                if (!HostCryptoPrimitives.FixedTimeEquals(hmac, expectedHmac))
                 {
-                    _activePairSecret = null;
-                    EmitJson(BuildHostRegisterJson());
-                    SendError(viewerSockId, "E_PAIR_LOCKED", "Pairing locked after 3 failed attempts");
+                    _pairFailures++;
+                    if (_pairFailures >= 3)
+                    {
+                        _activePairSecret = null;
+                        EmitJson(BuildHostRegisterJson());
+                        SendError(viewerSockId, "E_PAIR_LOCKED", "Pairing locked after 3 failed attempts");
+                    }
+                    else
+                    {
+                        SendError(viewerSockId, "E_SIG_INVALID", "Invalid pairing secret");
+                    }
+                    return;
                 }
-                else
-                {
-                    SendError(viewerSockId, "E_SIG_INVALID", "Invalid pairing secret");
-                }
-                return;
+            }
+            else
+            {
+                Log("طلب اقتران من غير رمز (الرمز اختياري)؛ في انتظار موافقتك على الجهاز.");
             }
 
             string sas = HostCryptoPrimitives.ComputeSas6Digits(_state.RoomId, ch.NonceH, nonceV, _hostPubSpki, ch.ViewerSpki);

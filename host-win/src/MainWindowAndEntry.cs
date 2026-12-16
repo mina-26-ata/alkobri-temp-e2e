@@ -1,6 +1,7 @@
 ﻿using System;
 using System.Collections.Generic;
 using System.Drawing;
+using System.IO;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
@@ -30,6 +31,12 @@ namespace AlKobri.Host
         private readonly Label _lblSessionBanner;
         private readonly System.Windows.Forms.Timer _frameTimer;
 
+        private readonly AppSettings _appSettings;
+        private readonly Button _btnSettings;
+        private NotifyIcon _tray;
+        private bool _reallyExit;
+        private bool _trayTipShown;
+
         private ActiveSessionBannerForm _floatingBanner;
         private ActiveSessionContext _activeSession;
         // Background file mode (bounded file jobs over frames 0x20/0x21). Null means disabled;
@@ -53,9 +60,16 @@ namespace AlKobri.Host
         private bool _forceNextKeyframe;
         private long _lastViewerActivityMs;
 
-        public MainWindowForm()
+        public MainWindowForm() : this(false) { }
+
+        // preview: renders the real window for CI screenshots. It writes nothing to the user's profile, shows no
+        // tray icon, starts no watchdog timer and does not listen.
+        public MainWindowForm(bool preview)
         {
-            _store = new DpapiHostStore(null);
+            _store = preview
+                ? new DpapiHostStore(Path.Combine(Path.GetTempPath(), "alkobri-preview", "host-state.dpapi"))
+                : new DpapiHostStore(null);
+            _appSettings = preview ? new AppSettings() : AppSettings.Load();
             _state = _store.LoadOrCreate(
                 HostCryptoPrimitives.CreateNewEcdsaP256PrivateBlob,
                 delegate { return Base64Url.Encode(HostCryptoPrimitives.RandomBytes(16)); });
@@ -69,7 +83,7 @@ namespace AlKobri.Host
             try { Icon = System.Drawing.Icon.ExtractAssociatedIcon(System.Windows.Forms.Application.ExecutablePath); } catch { }
 
             if (Program.PostUpdateFile != null) { Shown += delegate { try { System.IO.File.WriteAllText(Program.PostUpdateFile, "ok"); } catch { } }; }
-            if (Program.AutoListen) { Shown += delegate { ToggleListeningAsync(); }; }
+            if (Program.AutoListen && !preview) { Shown += delegate { ToggleListeningAsync(); }; }
             Size = new Size(640, 812);
             FormBorderStyle = FormBorderStyle.FixedSingle;
             MaximizeBox = false;
@@ -82,13 +96,16 @@ namespace AlKobri.Host
 
             _lblSessionBanner = new Label
             {
-                Bounds = new Rectangle(20, 14, 585, 34),
+                Bounds = new Rectangle(150, 14, 455, 34),
                 BackColor = Color.FromArgb(30, 41, 59),
                 ForeColor = Color.FromArgb(148, 163, 184),
                 TextAlign = ContentAlignment.MiddleCenter,
                 Font = new Font("Segoe UI", 10f, FontStyle.Bold),
                 Text = "الحالة: متوقف — فتح البرنامج وحده لا يمنح أي وصول"
             };
+
+            _btnSettings = MakeButton("الإعدادات", new Rectangle(20, 14, 120, 34), Color.FromArgb(51, 65, 85));
+            _btnSettings.Click += delegate { OpenSettings(); };
 
             Label lblRelay = new Label { Text = "رابط وسيط الاتصال (WSS):", Bounds = new Rectangle(430, 60, 175, 24) };
             _txtRelayUrl = new TextBox
@@ -135,7 +152,7 @@ namespace AlKobri.Host
             _btnStopSession.Enabled = false;
             _btnStopSession.Click += delegate { StopActiveSession("E_HOST_STOPPED"); };
 
-            Label lblPair = new Label { Text = "رمز اقتران لمرة واحدة (5 دقائق):", Bounds = new Rectangle(410, 220, 195, 24) };
+            Label lblPair = new Label { Text = "رمز اقتران اختياري (5 دقائق):", Bounds = new Rectangle(410, 220, 195, 24) };
             _txtPairCode = new TextBox
             {
                 Bounds = new Rectangle(215, 218, 190, 28),
@@ -250,7 +267,7 @@ namespace AlKobri.Host
 
             Controls.AddRange(new Control[]
             {
-                _lblSessionBanner, lblRelay, _txtRelayUrl, lblToken, _txtRelayToken, lblRoom, _txtRoomId, btnCopyRoom,
+                _btnSettings, _lblSessionBanner, lblRelay, _txtRelayUrl, lblToken, _txtRelayToken, lblRoom, _txtRoomId, btnCopyRoom,
                 _btnToggleListen, _btnStopSession, lblPair, _txtPairCode, btnGenPair, btnCopyPair,
                 lblPairedList, _lstPaired, btnRevoke, _txtLog,
                 _lblHealth, _lblBgStatus, btnBgPick, _lstBgRoots, _cmbBgMode, _btnBgRemove, _btnBgAll, _btnBgStop
@@ -317,7 +334,7 @@ namespace AlKobri.Host
 
             WireEvents();
             RefreshPairedList();
-            _watchdog = new System.Threading.Timer(OnWatchdog, null, 3000, 3000);
+            if (!preview) _watchdog = new System.Threading.Timer(OnWatchdog, null, 3000, 3000);
         }
 
         private void WireEvents()
@@ -354,6 +371,7 @@ namespace AlKobri.Host
                     {
                         StopActiveSession("NETWORK_LOST");
                         _listening = false;
+                        _handshake.PairingOpen = false;
                         UpdateStatusBanner();
                         AppendLog("انقطع الاتصال بالوسيط؛ تم إيقاف التحكم وتحرير أي مفاتيح معلقة.");
                         if (_wantListening) StartReconnectLoop();
@@ -361,8 +379,17 @@ namespace AlKobri.Host
                 });
             };
 
-            FormClosing += delegate
+            FormClosing += delegate(object closingSender, FormClosingEventArgs closingArgs)
             {
+                // v4.2.0 (Mina): "hide on close" keeps the program in the notification area instead of quitting.
+                if (!_reallyExit && _appSettings.HideOnClose)
+                {
+                    closingArgs.Cancel = true;
+                    HideToTray();
+                    return;
+                }
+                DisposeTrayIcon();
+                _handshake.PairingOpen = false;
                 _wantListening = false;
                 try { if (_watchdog != null) _watchdog.Dispose(); } catch { }
                 _frameTimer.Stop();
@@ -380,6 +407,7 @@ namespace AlKobri.Host
                 _wantListening = false;
                 StopActiveSession("E_HOST_STOPPED");
                 _listening = false;
+                _handshake.PairingOpen = false;
                 await _transport.CloseCleanAsync();
                 UpdateStatusBanner();
                 AppendLog("تم إغلاق الاستقبال يدويًا.");
@@ -424,6 +452,8 @@ namespace AlKobri.Host
                     await _transport.ConnectAsync(new Uri(fullUrl), cts.Token);
                 }
                 _listening = true;
+                // v4.2.0: receiving on = pairing open. A new assistant still needs the user's approval on the PC.
+                _handshake.PairingOpen = true;
                 await _transport.SendJsonAsync(_handshake.BuildHostRegisterJson());
                 UpdateStatusBanner();
                 AppendLog("تم الاتصال بالوسيط في وضع انتظار الطلبات الموقّعة.");
@@ -551,7 +581,7 @@ namespace AlKobri.Host
                 return;
             }
             _txtPairCode.Text = _handshake.CreatePairingSecretBase64Url();
-            AppendLog("تم توليد رمز اقتران مؤقت صالح لمدة 5 دقائق ولمرة واحدة.");
+            AppendLog("رمز اقتران اختياري صالح 5 دقايق ولمرة واحدة. الاقتران شغال من غير رمز أصلًا؛ الرمز ده تأكيد زيادة.");
         }
 
         private void RevokeSelectedPeer()
@@ -865,6 +895,137 @@ namespace AlKobri.Host
                 _btnStopSession.Enabled = false;
                 _btnToggleListen.Text = "فتح الاستقبال";
             }
+            UpdateTrayState();
+        }
+
+        // ---- v4.2.0: settings window, tray icon, start with Windows, restore defaults ----
+
+        private void OpenSettings()
+        {
+            bool restore = false;
+            using (SettingsForm f = new SettingsForm(_appSettings, false))
+            {
+                f.HideOnCloseChanged += delegate { if (_appSettings.HideOnClose) EnsureTrayIcon(); else DisposeTrayIcon(); };
+                f.RestoreRequested += delegate { restore = true; f.Close(); };
+                f.ShowDialog(this);
+            }
+            if (restore) RestoreDefaults();
+        }
+
+        private void EnsureTrayIcon()
+        {
+            if (_tray != null) return;
+            try
+            {
+                Icon ico = null;
+                try { ico = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }
+                if (ico == null) ico = SystemIcons.Application;
+                ContextMenuStrip menu = new ContextMenuStrip();
+                menu.RightToLeft = RightToLeft.Yes;
+                ToolStripMenuItem miOpen = new ToolStripMenuItem("فتح الكوبري");
+                miOpen.Click += delegate { ShowFromTray(); };
+                ToolStripMenuItem miStop = new ToolStripMenuItem("إيقاف الجلسة فورًا");
+                miStop.Click += delegate { StopActiveSession("E_HOST_STOPPED"); UpdateStatusBanner(); };
+                ToolStripMenuItem miExit = new ToolStripMenuItem("خروج");
+                miExit.Click += delegate { _reallyExit = true; Close(); };
+                menu.Items.Add(miOpen);
+                menu.Items.Add(miStop);
+                menu.Items.Add(new ToolStripSeparator());
+                menu.Items.Add(miExit);
+                _tray = new NotifyIcon { Icon = ico, Text = "الكوبري — شغال", ContextMenuStrip = menu, Visible = true };
+                _tray.DoubleClick += delegate { ShowFromTray(); };
+                UpdateTrayState();
+            }
+            catch { _tray = null; }
+        }
+
+        private void DisposeTrayIcon()
+        {
+            try
+            {
+                if (_tray != null) { _tray.Visible = false; _tray.Dispose(); }
+            }
+            catch { }
+            _tray = null;
+        }
+
+        private void UpdateTrayState()
+        {
+            if (_tray == null) return;
+            try
+            {
+                if (_activeSession != null) _tray.Text = "الكوبري — جلسة تحكم نشطة";
+                else if (_listening) _tray.Text = "الكوبري — في انتظار (الاستقبال شغال)";
+                else _tray.Text = "الكوبري — شغال";
+            }
+            catch { }
+        }
+
+        private void HideToTray()
+        {
+            EnsureTrayIcon();
+            Hide();
+            if (_tray != null && !_trayTipShown)
+            {
+                _trayTipShown = true;
+                try { _tray.ShowBalloonTip(4000, "الكوبري", "البرنامج لسه شغال في الشريط تحت. دبل كليك على الأيقونة يفتحه تاني.", ToolTipIcon.Info); }
+                catch { }
+            }
+        }
+
+        private void ShowFromTray()
+        {
+            try
+            {
+                Show();
+                WindowState = FormWindowState.Normal;
+                Activate();
+                BringToFront();
+            }
+            catch { }
+        }
+
+        // "Restore defaults": every setting back to first-run state, then the wizard from the beginning.
+        // The device identity, the room id and the paired assistants stay, so nothing has to be re-created.
+        private void RestoreDefaults()
+        {
+            DialogResult confirm = MessageBox.Show(this,
+                "استعادة كل الإعدادات من الأول؟\n\nهيرجع: الإيميل، ورابط الوسيط، والخيارات (تشغيل مع الويندوز وإخفاء عند الغلق)، وهيفتح معالج الإعداد من جديد.\n\nهيفضل زي ما هو: هوية الجهاز، ومعرّف الغرفة، والمساعدون المقترنون — فمش هتحتاج تعمل حساب Cloudflare جديد.",
+                "استعادة الافتراضي", MessageBoxButtons.YesNo, MessageBoxIcon.Warning);
+            if (confirm != DialogResult.Yes) return;
+
+            _wantListening = false;
+            StopActiveSession("E_HOST_STOPPED");
+            _listening = false;
+            _handshake.PairingOpen = false;
+            try { _transport.CloseCleanAsync(); } catch { }
+
+            HostStartup.Set(false);
+            _appSettings.HideOnClose = false;
+            _appSettings.Save();
+            DisposeTrayIcon();
+
+            try { File.Delete(SetupWizardInfo.SettingsPath()); } catch { }
+            _state.RelayBaseUrl = SetupWizardInfo.RelayWssUrl(_state.RoomId);
+            _state.RelayToken = string.Empty;
+            _store.Save(_state);
+            _txtRelayUrl.Text = _state.RelayBaseUrl;
+            _txtRelayToken.Text = string.Empty;
+            UpdateStatusBanner();
+            AppendLog("تمت استعادة الإعدادات الافتراضية. معالج الإعداد هيفتح من الأول.");
+
+            string email = null;
+            try
+            {
+                Hide();
+                using (SetupWizardForm w = new SetupWizardForm(_state.RoomId, false))
+                {
+                    w.ShowDialog();
+                    if (w.Completed) { email = w.Email; SetupWizardInfo.MarkDone(email); }
+                }
+            }
+            catch { }
+            finally { Show(); Activate(); }
         }
 
         private void RefreshPairedList()
@@ -1053,6 +1214,12 @@ namespace AlKobri.Host
                 Application.SetCompatibleTextRenderingDefault(false);
                 return WizardShots(args[1]);
             }
+            if (args != null && args.Length > 1 && args[0] == "--ui-shots")
+            {
+                Application.EnableVisualStyles();
+                Application.SetCompatibleTextRenderingDefault(false);
+                return UiShots(args[1]);
+            }
             if (args != null && args.Length > 1 && args[0] == "--updater-hold")
             {
                 System.Threading.Thread.Sleep(int.Parse(args[1]) * 1000);
@@ -1113,7 +1280,7 @@ namespace AlKobri.Host
                 }
                 SetupWizardForm w = new SetupWizardForm(st.RoomId, false);
                 Application.Run(w);
-                if (w.Completed) { SetupWizardInfo.MarkDone(null); }
+                if (w.Completed) { SetupWizardInfo.MarkDone(w.Email); }
             }
             catch { }
         }
@@ -1139,6 +1306,36 @@ namespace AlKobri.Host
             System.IO.File.WriteAllText(System.IO.Path.Combine(dir, "prompt.txt"), SetupWizardInfo.BuildPrompt("user@example.com", "AbCdEfGhIjKlMnOpQrStUw"), new UTF8Encoding(false));
             System.IO.File.WriteAllText(System.IO.Path.Combine(dir, "relay.txt"), SetupWizardInfo.RelayWssUrl("AbCdEfGhIjKlMnOpQrStUw"));
             f.Close();
+            return 0;
+        }
+
+        // CI helper: renders the main window and the settings window to PNG. Writes nothing to the user profile.
+        private static int UiShots(string dir)
+        {
+            System.IO.Directory.CreateDirectory(dir);
+            MainWindowForm m = new MainWindowForm(true);
+            m.Show();
+            Application.DoEvents(); System.Threading.Thread.Sleep(500); Application.DoEvents();
+            using (Bitmap bmp = new Bitmap(m.Width, m.Height))
+            {
+                m.DrawToBitmap(bmp, new Rectangle(0, 0, m.Width, m.Height));
+                bmp.Save(System.IO.Path.Combine(dir, "main.png"), System.Drawing.Imaging.ImageFormat.Png);
+            }
+            AppSettings s = new AppSettings();
+            s.HideOnClose = true;
+            using (SettingsForm f = new SettingsForm(s, true))
+            {
+                f.Show();
+                f.PreviewState("✔ القفل هيخفيه في الشريط تحت.");
+                Application.DoEvents(); System.Threading.Thread.Sleep(400); Application.DoEvents();
+                using (Bitmap bmp = new Bitmap(f.Width, f.Height))
+                {
+                    f.DrawToBitmap(bmp, new Rectangle(0, 0, f.Width, f.Height));
+                    bmp.Save(System.IO.Path.Combine(dir, "settings.png"), System.Drawing.Imaging.ImageFormat.Png);
+                }
+                f.Close();
+            }
+            m.Close();
             return 0;
         }
 

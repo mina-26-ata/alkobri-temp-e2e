@@ -92,7 +92,7 @@ export class AutomatedAssistantClient {
 
   async pair({ roomId, pairSecretB64, expectedHostPeerId = null }) {
     if (!this.socket) throw new Error("Socket not attached");
-    const pairSecretBytes = base64urlDecode(pairSecretB64);
+    const pairSecretBytes = base64urlDecode(pairSecretB64 || "");
 
     const challengeMsg = await this._sendHelloAndWaitChallenge(roomId, "pair");
     const hostSpkiBytes = base64urlDecode(challengeMsg.host_pub_spki);

@@ -7,7 +7,7 @@
 //
 // API (all POST JSON unless noted, GET /state, GET /screenshot.png):
 //   /connect {relay, roomId}           open relay socket
-//   /pair {pairSecret}                 first-time pairing (waits for the host's local approval)
+//   /pair [{pairSecret}]               first-time pairing (waits for the host's local approval); no code needed
 //   /session {}                        request session (waits for the host's local approval)
 //   /click {x,y,button?,count?}  /move  /drag  /wheel  /key {mods,key}  /type {text}
 //   /end {}
@@ -146,8 +146,9 @@ export class HeadlessController {
     if (this.ws) { try { this.ws.close(); } catch {} this.ws = null; }
   }
 
-  async pair({ pairSecret }) {
-    const r = await this.agent.pair({ roomId: this.roomId, pairSecretB64: pairSecret });
+  async pair({ pairSecret = "" }) {
+    // v4.2.0: pairing needs no code. An optional one-time code is extra confirmation only.
+    const r = await this.agent.pair({ roomId: this.roomId, pairSecretB64: pairSecret || "" });
     const pin = this.agent.pinnedHosts.get(this.roomId);
     this.saved.hosts[this.roomId] = { hostPeerId: pin.hostPeerId, spki: b64(pin.hostPubSpkiBytes) };
     this._save(this.saved);

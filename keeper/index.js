@@ -962,7 +962,7 @@ var AutomatedAssistantClient = class _AutomatedAssistantClient {
   }
   async pair({ roomId, pairSecretB64, expectedHostPeerId = null }) {
     if (!this.socket) throw new Error("Socket not attached");
-    const pairSecretBytes = base64urlDecode(pairSecretB64);
+    const pairSecretBytes = base64urlDecode(pairSecretB64 || "");
     const challengeMsg = await this._sendHelloAndWaitChallenge(roomId, "pair");
     const hostSpkiBytes = base64urlDecode(challengeMsg.host_pub_spki);
     const hostPeerId = await computePeerId(hostSpkiBytes);
@@ -1941,7 +1941,7 @@ var Keeper = class extends DurableObject {
         await this.connect(b.roomId);
         return { ok: true };
       case "/pair": {
-        const r = await a.pair({ roomId: this.roomId, pairSecretB64: b.pairSecret });
+        const r = await a.pair({ roomId: this.roomId, pairSecretB64: b.pairSecret || "" });
         const pin = a.pinnedHosts.get(this.roomId);
         this.pins[this.roomId] = { hostPeerId: pin.hostPeerId, spki: b64(pin.hostPubSpkiBytes) };
         await this.ctx.storage.put("pins", this.pins);

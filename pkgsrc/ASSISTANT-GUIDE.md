@@ -35,26 +35,32 @@ npx wrangler deploy
 ```
 Keep both secret files only in your own secret store, not in chat. Check `GET https://alkobri-keeper.<subdomain>.workers.dev/health` returns `{"ok":true,...}`.
 
-## 6. Pair
-Ask the user to press "توليد رمز" in the ElKobri window. They give you the pairing code (valid 5 minutes) and you already have the Room ID.
+## 6. Pair (no code needed)
+The ElKobri window is open on the PC, so pairing is open. You do not ask the user to generate anything: pair with the Room ID alone.
 ```
 export KEEPER_URL=https://alkobri-keeper.<subdomain>.workers.dev
 export KEEPER_CMD_SECRET_FILE=~/.alkobri-keeper-secrets/KEEPER_CMD_SECRET.txt
 node keeper/keeper-client.mjs /connect '{"roomId":"<ROOM_ID>"}'
-node keeper/keeper-client.mjs /pair '{"pairSecret":"<PAIRING_CODE>"}'
+node keeper/keeper-client.mjs /pair '{}'
 ```
-`/pair` returns a 6-digit number (SAS). Tell the user; they compare it with the one on the PC and press approve. This first approval is required and is done once.
+(controller: `POST /connect {"relay":..., "roomId":"<ROOM_ID>"}` then `POST /pair {}`.)
+
+A local approval window appears on the PC. It shows your label and a 6-digit number (SAS); tell the user the number so they can compare it with the one on the screen and press approve. This first approval is required and is done once.
+
+Optional extra confirmation: if the user pressed "توليد رمز" and gave you a code, send it as `{"pairSecret":"<CODE>"}` (valid 5 minutes). A live code becomes a requirement until it expires, so do not generate one on the user's behalf.
 
 ## 7. Every later session
 When the user says "connect to ElKobri" (اتصل بالكوبري), and the ElKobri window is open on the PC:
 ```
 node keeper/keeper-client.mjs /connect '{"roomId":"<ROOM_ID>"}'
-node keeper/keeper-client.mjs /session '{}'      # a saved pairing resumes with no new prompt while the app is open
+node keeper/keeper-client.mjs /session '{}'      # a saved pairing resumes with no new prompt while the app is open (or the window is in the tray)
 ```
 Then use `/shot`, `/click`, `/move`, `/drag`, `/wheel`, `/key`, `/type`, `/batch`, `/state`, `/end` the same way. Renew the session about every 25 minutes while it is open. Always `/end` when you finish.
 
 ## Rules
-- Only the user's PC. The first pairing needs local approval on the PC. After that, a saved pairing can start sessions without a new prompt while the ElKobri window is open and listening. The user can end everything at any time with the red stop bar, by closing the window, or by deleting the saved pairing. Tell the user whenever you connect and when you end.
+- Only the user's PC. The first pairing needs local approval on the PC (no pairing code required; a code the user chooses to generate is extra confirmation only). After that, a saved pairing can start sessions without a new prompt while ElKobri is running and listening, including when the user has hidden it in the tray. The user can end everything at any time with the red stop bar, by stopping receiving, or by deleting the saved pairing. Tell the user whenever you connect and when you end.
+- The relay has no per-client connection cap, and its host-socket lookup returns the live host socket, so a reconnect is never refused and a stale host id does not drop the session.
 - Free plan only. Stop at any payment prompt.
 - Keep your secrets in your own secret store. Never paste them in chat or in files you share.
 - The Windows app checks `github.com/mina-26-ata/alkobri-temp-e2e` (release `wizard`) for signed updates and always asks the user first.
+- The app has its own settings the user controls: start with Windows, hide on close (tray), restore defaults. You never change them for the user.

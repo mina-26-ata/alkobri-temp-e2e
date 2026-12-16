@@ -1,7 +1,7 @@
 // ALKOBRI-PROTO v1 — Hibernation-Safe SQLite Durable Object Engine
 // Designed so the Durable Object can be evicted from memory at any moment while idle
 // and reconstruct 100% of its state upon waking via:
-//   - `ctx.storage.sql` (SQLite persistent tables: `room_owner`, `rate_limits`)
+//   - `ctx.storage.sql` (SQLite persistent table: `room_owner`)
 //   - `ctx.getWebSockets(tag)` + `ws.deserializeAttachment()` / `ws.serializeAttachment()`
 // Zero `setInterval`/`setTimeout` timers are held, preserving full WebSocket Hibernation eligibility.
 
@@ -13,8 +13,6 @@ import {
 } from "../../proto/crypto-e2ee.mjs";
 import { TranscriptLayouts, base64urlDecode } from "../../proto/transcript.mjs";
 
-const RATE_WINDOW_MS = 600_000; // 10 minutes
-const MAX_ATTEMPTS_PER_WINDOW = 5;
 const CLOCK_SKEW_LIMIT_MS = 120_000;
 
 export function initRoomSqlSchema(sql) {
@@ -25,18 +23,22 @@ export function initRoomSqlSchema(sql) {
       host_peer_id TEXT NOT NULL,
       host_pub_spki TEXT NOT NULL,
       pairing_open INTEGER NOT NULL DEFAULT 0,
+      active_host_socket_id TEXT,
       updated_at_ms INTEGER NOT NULL
     );
-    CREATE TABLE IF NOT EXISTS rate_limits (
-      client_key TEXT NOT NULL,
-      ts_ms INTEGER NOT NULL
-    );
-    CREATE INDEX IF NOT EXISTS idx_rate_limits_lookup ON rate_limits (client_key, ts_ms);
   `);
+  // Rooms created before v4.2.0 do not have the column yet; ALTER throws once it is there, which is fine.
+  try {
+    sql.exec(`ALTER TABLE room_owner ADD COLUMN active_host_socket_id TEXT`);
+  } catch {}
 }
 
 function getRoomOwnerRow(sql) {
-  const rows = [...sql.exec(`SELECT room_id, host_peer_id, host_pub_spki, pairing_open FROM room_owner WHERE id = 1`)];
+  const rows = [
+    ...sql.exec(
+      `SELECT room_id, host_peer_id, host_pub_spki, pairing_open, active_host_socket_id FROM room_owner WHERE id = 1`
+    ),
+  ];
   return rows.length > 0 ? rows[0] : null;
 }
 
@@ -55,28 +57,32 @@ function upsertRoomOwner(sql, { roomId, hostPeerId, hostPubSpki, pairingOpen, no
   );
 }
 
-function checkAndRecordRateLimit(sql, clientKey, nowMs) {
-  const cutoff = nowMs - RATE_WINDOW_MS;
-  sql.exec(`DELETE FROM rate_limits WHERE ts_ms < ?`, cutoff);
-  const rows = [
-    ...sql.exec(
-      `SELECT COUNT(*) AS cnt, MIN(ts_ms) AS oldest FROM rate_limits WHERE client_key = ? AND ts_ms >= ?`,
-      clientKey,
-      cutoff
-    ),
-  ];
-  const cnt = Number(rows[0]?.cnt ?? 0);
-  if (cnt >= MAX_ATTEMPTS_PER_WINDOW) {
-    const oldest = Number(rows[0]?.oldest ?? nowMs);
-    return { allowed: false, retryAfterMs: Math.max(1000, RATE_WINDOW_MS - (nowMs - oldest)) };
+// v4.2.0: a stale stored socket id must never win over a live host socket, and this lookup must never close a
+// live host. It returns the socket whose id is stored when that socket is still live; otherwise it returns a live
+// host socket (preferring an authenticated one) and writes that socket's id into the room row, so the stale id is
+// overwritten instead of kept. Genuine supersedes (a new host connection, a duplicate host_register) stay as they are.
+function getActiveHostSocket(ctx, sql) {
+  const owner = getRoomOwnerRow(sql);
+  if (!owner) return null;
+  const stored = owner.active_host_socket_id || null;
+  let fallback = null;
+  let fallbackAtt = null;
+  for (const ws of ctx.getWebSockets("host")) {
+    const att = ws.deserializeAttachment();
+    if (!att) continue;
+    if (stored && att.socketId === stored) return ws;
+    if (!fallback || (!fallbackAtt.authenticated && att.authenticated)) {
+      fallback = ws;
+      fallbackAtt = att;
+    }
   }
-  sql.exec(`INSERT INTO rate_limits (client_key, ts_ms) VALUES (?, ?)`, clientKey, nowMs);
-  return { allowed: true, retryAfterMs: 0 };
-}
-
-function findHostSocket(ctx) {
-  const hosts = ctx.getWebSockets("host");
-  return hosts.length > 0 ? hosts[0] : null;
+  if (!fallback) return null;
+  sql.exec(
+    `UPDATE room_owner SET active_host_socket_id = ?, updated_at_ms = ? WHERE id = 1`,
+    fallbackAtt.socketId,
+    Date.now()
+  );
+  return fallback;
 }
 
 function findViewerSocketById(ctx, targetSocketId) {
@@ -145,7 +151,7 @@ export async function handleHibernatedMessage(ctx, ws, message, nowMs = Date.now
         } catch {}
       }
     } else if (att.role === "viewer") {
-      const hostWs = findHostSocket(ctx);
+      const hostWs = getActiveHostSocket(ctx, sql);
       const hostAtt = hostWs?.deserializeAttachment();
       if (!hostWs || !hostAtt?.authenticated || hostAtt.activeViewerSocketId !== att.socketId) {
         sendJsonSafe(ws, {
@@ -242,6 +248,7 @@ async function handleHostSignaling(ctx, sql, hostWs, att, msg, nowMs) {
 
     att.authenticated = true;
     hostWs.serializeAttachment(att);
+    sql.exec(`UPDATE room_owner SET active_host_socket_id = ?, updated_at_ms = ? WHERE id = 1`, att.socketId, nowMs);
     sendJsonSafe(hostWs, { type: "host_registered", v: 1, room_id: msg.room_id });
     return;
   }
@@ -272,7 +279,7 @@ async function handleHostSignaling(ctx, sql, hostWs, att, msg, nowMs) {
 }
 
 async function handleViewerSignaling(ctx, sql, viewerWs, att, msg, nowMs) {
-  const hostWs = findHostSocket(ctx);
+  const hostWs = getActiveHostSocket(ctx, sql);
   const hostAtt = hostWs?.deserializeAttachment();
   const owner = getRoomOwnerRow(sql);
 
@@ -282,17 +289,7 @@ async function handleViewerSignaling(ctx, sql, viewerWs, att, msg, nowMs) {
   }
 
   if (msg.type === "viewer_hello") {
-    const rl = checkAndRecordRateLimit(sql, att.clientIp || "unknown", nowMs);
-    if (!rl.allowed) {
-      sendJsonSafe(viewerWs, {
-        type: "error",
-        v: 1,
-        code: "E_RATE_LIMITED",
-        message: "Rate limit exceeded",
-        retry_after_ms: rl.retryAfterMs,
-      });
-      return;
-    }
+    // v4.2.0: the per-client connection cap is gone. A reconnect is never refused for rate.
     if (msg.mode === "pair" && Number(owner.pairing_open) !== 1) {
       sendJsonSafe(viewerWs, {
         type: "error",
@@ -315,11 +312,18 @@ export function handleHibernatedClose(ctx, ws) {
   if (!att) return;
 
   if (att.role === "host") {
+    // v4.2.0: clear the stored id only when the socket that closed is the one stored.
+    try {
+      const owner = getRoomOwnerRow(ctx.storage.sql);
+      if (owner && owner.active_host_socket_id === att.socketId) {
+        ctx.storage.sql.exec(`UPDATE room_owner SET active_host_socket_id = NULL, updated_at_ms = ? WHERE id = 1`, Date.now());
+      }
+    } catch {}
     for (const vws of ctx.getWebSockets("viewer")) {
       sendJsonSafe(vws, { type: "error", v: 1, code: "E_HOST_STOPPED", message: "Host disconnected" });
     }
   } else if (att.role === "viewer") {
-    const hostWs = findHostSocket(ctx);
+    const hostWs = getActiveHostSocket(ctx, ctx.storage.sql);
     if (hostWs) {
       const hostAtt = hostWs.deserializeAttachment();
       if (hostAtt && hostAtt.activeViewerSocketId === att.socketId) {
